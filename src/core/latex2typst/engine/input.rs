@@ -37,13 +37,20 @@ use super::token::TexToken;
 use super::utils::TokenSource;
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::{Rc, Weak};
+use std::sync::OnceLock;
 
 const MAX_UNDONE_ENTRIES: usize = 64;
 const MAX_UNDONE_PER_NAME: usize = 4;
 const MAX_UNDONE_LOG_TOKENS: usize = 256;
 const MAX_UNDONE_TOTAL_TOKENS: usize = 4_096;
+const MAX_DELIM_EOF_MISSES: usize = 1_024;
+const BRACE_INDEX_MIN_LEN: usize = 1_024;
+const DELIM_INDEX_MIN_LEN: usize = 1_024;
+const DELIM_INDEX_BUILD_MISSES: u8 = 3;
+const DELIM_INDEX_REBUILD_FP_SCANS: u8 = 4;
+const DELIM_BLOCK_BUILD_FP_SCANS: u8 = 2;
 
 /// Marks, in the tokens of the document and of macro bodies, where a space
 /// separated a control word from the `@` after it (see
@@ -349,6 +356,804 @@ struct Undone {
     eat_all: bool,
 }
 
+/// Precomputed prefix brace sums on a reversed `Frame::tokens` slice so
+/// repeated unclosed-brace checks over large frames finish in O(1).
+#[derive(Debug)]
+struct BraceIndex {
+    prefix: Vec<i32>,
+    suffix_min: Vec<i32>,
+}
+
+impl BraceIndex {
+    fn build(tokens: &[TexToken]) -> Self {
+        let mut prefix = Vec::with_capacity(tokens.len() + 1);
+        let mut suffix_min = Vec::with_capacity(tokens.len() + 1);
+        let mut acc = 0i32;
+        let mut max_prefix = 0i32;
+        prefix.push(0);
+        suffix_min.push(0);
+        for tok in tokens {
+            match tok {
+                TexToken::BeginGroup => acc += 1,
+                TexToken::EndGroup => acc -= 1,
+                _ => {}
+            }
+            if acc > max_prefix {
+                max_prefix = acc;
+            }
+            prefix.push(acc);
+            suffix_min.push(acc - max_prefix);
+        }
+        Self { prefix, suffix_min }
+    }
+
+    fn closes(&self, len: usize, depth: usize) -> bool {
+        len > 0 && depth >= 1 && (depth as i64) + (self.suffix_min[len] as i64) <= 0
+    }
+
+    fn net_balance(&self, len: usize) -> i64 {
+        self.prefix[len] as i64
+    }
+}
+
+const ROLL_BASE: u64 = 0x9e37_79b9_7f4a_7c15;
+const RING_LEN: usize = 1_024;
+const RING_MASK: usize = RING_LEN - 1;
+const U8_SCALES: [usize; 3] = [1, 2, 4];
+const U8_MAX_SLOTS: [usize; 3] = [32_768, 65_536, 131_072];
+const BLOOM_SCALES: [usize; 10] = [3, 5, 6, 8, 16, 32, 64, 128, 256, 512];
+const BLOOM_MAX_BITS: [usize; 10] = [
+    2_097_152, 2_097_152, 2_097_152, 2_097_152, 2_097_152, 1_048_576, 1_048_576, 1_048_576,
+    1_048_576, 1_048_576,
+];
+const BLOCK_SIZES: [usize; 4] = [4, 16, 64, 256];
+const MAX_BLOCK_INDEX_ENTRIES: usize = 1_048_576;
+const MAX_BLOCK_CANDIDATES: usize = 4_096;
+
+const fn pow_u64(base: u64, exp: usize) -> u64 {
+    let mut res = 1u64;
+    let mut i = 0;
+    while i < exp {
+        res = res.wrapping_mul(base);
+        i += 1;
+    }
+    res
+}
+
+const U8_POW: [u64; 3] = [
+    pow_u64(ROLL_BASE, U8_SCALES[0]),
+    pow_u64(ROLL_BASE, U8_SCALES[1]),
+    pow_u64(ROLL_BASE, U8_SCALES[2]),
+];
+const BLOOM_POW: [u64; 10] = [
+    pow_u64(ROLL_BASE, BLOOM_SCALES[0]),
+    pow_u64(ROLL_BASE, BLOOM_SCALES[1]),
+    pow_u64(ROLL_BASE, BLOOM_SCALES[2]),
+    pow_u64(ROLL_BASE, BLOOM_SCALES[3]),
+    pow_u64(ROLL_BASE, BLOOM_SCALES[4]),
+    pow_u64(ROLL_BASE, BLOOM_SCALES[5]),
+    pow_u64(ROLL_BASE, BLOOM_SCALES[6]),
+    pow_u64(ROLL_BASE, BLOOM_SCALES[7]),
+    pow_u64(ROLL_BASE, BLOOM_SCALES[8]),
+    pow_u64(ROLL_BASE, BLOOM_SCALES[9]),
+];
+const BLOCK_POW: [u64; 4] = [
+    pow_u64(ROLL_BASE, BLOCK_SIZES[0]),
+    pow_u64(ROLL_BASE, BLOCK_SIZES[1]),
+    pow_u64(ROLL_BASE, BLOCK_SIZES[2]),
+    pow_u64(ROLL_BASE, BLOCK_SIZES[3]),
+];
+
+/// Precomputed metadata and lazy KMP prefix table attached to a literal
+/// delimiter in a macro signature so repeated calls reuse KMP and O(1) miss keys.
+#[derive(Debug)]
+pub(crate) struct CompiledDelim {
+    pub(crate) id: u64,
+    pub(crate) brace_free: bool,
+    pub(crate) all_same: bool,
+    pub(crate) net_braces: i64,
+    pub(crate) min_brace: i64,
+    lps: OnceLock<Vec<usize>>,
+}
+
+impl CompiledDelim {
+    pub(crate) fn new(id: u64, tokens: &[TexToken]) -> Self {
+        let mut brace_free = true;
+        let mut net_braces = 0i64;
+        let mut min_brace = 0i64;
+        let mut all_same = true;
+        let first = tokens.first();
+        for tok in tokens {
+            if first.is_some_and(|f| tok != f) {
+                all_same = false;
+            }
+            match tok {
+                TexToken::BeginGroup => {
+                    brace_free = false;
+                    net_braces += 1;
+                }
+                TexToken::EndGroup => {
+                    brace_free = false;
+                    net_braces -= 1;
+                    if net_braces < min_brace {
+                        min_brace = net_braces;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self {
+            id,
+            brace_free,
+            all_same,
+            net_braces,
+            min_brace,
+            lps: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn lps(&self, tokens: &[TexToken]) -> &[usize] {
+        self.lps.get_or_init(|| kmp_prefix_table(tokens))
+    }
+}
+
+fn mix64(mut x: u64) -> u64 {
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    x ^ (x >> 33)
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (bytes.len() as u64);
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    mix64(h)
+}
+
+fn hash_token(tok: &TexToken) -> u64 {
+    let raw = match tok {
+        TexToken::ControlSeq(s) => (1u64 << 56) ^ hash_bytes(s.as_bytes()),
+        TexToken::BeginGroup => 2u64 << 56,
+        TexToken::EndGroup => 3u64 << 56,
+        TexToken::Param(n) => (4u64 << 56) | (*n as u64),
+        TexToken::DeferredParam(n) => (5u64 << 56) | (*n as u64),
+        TexToken::Char(c) => (6u64 << 56) | (*c as u64),
+        TexToken::Space => 7u64 << 56,
+        TexToken::Comment(s) => (8u64 << 56) ^ hash_bytes(s.as_bytes()),
+        TexToken::MathShift => 9u64 << 56,
+        TexToken::AlignTab => 10u64 << 56,
+        TexToken::Superscript => 11u64 << 56,
+        TexToken::Subscript => 12u64 << 56,
+        TexToken::ActiveChar(c) => (13u64 << 56) | (*c as u64),
+        TexToken::EndOfInput => 14u64 << 56,
+    };
+    mix64(raw)
+}
+
+fn frame_range_totals(frames: &[Frame]) -> (usize, i64) {
+    let Some(first) = frames.first() else {
+        return (0, 0);
+    };
+    let last = &frames[frames.len() - 1];
+    let tokens = (last.cum_tokens_below + last.tokens.len()) - first.cum_tokens_below;
+    let braces = (last.cum_braces_below + last.net_braces) - first.cum_braces_below;
+    (tokens, braces)
+}
+
+fn frames_dip_below_zero(active_frames: &[Frame]) -> bool {
+    let mut depth_acc = 0i64;
+    for f in active_frames.iter().rev() {
+        let min_from_top = if let Some(bi) = &f.brace_index {
+            bi.suffix_min[f.tokens.len()] as i64
+        } else if !f.started {
+            f.min_brace_from_top
+        } else {
+            let mut acc = 0i64;
+            let mut min_acc = 0i64;
+            for tok in f.tokens.iter().rev() {
+                match tok {
+                    TexToken::BeginGroup => acc += 1,
+                    TexToken::EndGroup => {
+                        acc -= 1;
+                        if acc < min_acc {
+                            min_acc = acc;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            min_acc
+        };
+        if depth_acc + min_from_top < 0 {
+            return true;
+        }
+        depth_acc += f.net_braces;
+    }
+    false
+}
+
+fn raw_token_at(frames: &[Frame], reach_base: usize, rem: usize) -> Option<&TexToken> {
+    if rem == 0 {
+        return None;
+    }
+    let total = frames
+        .last()
+        .map_or(0, |f| (f.cum_tokens_below - reach_base) + f.tokens.len());
+    if rem > total {
+        return None;
+    }
+    let fi = frames.partition_point(|f| (f.cum_tokens_below - reach_base) + f.tokens.len() < rem);
+    let f = frames.get(fi)?;
+    let idx = rem.checked_sub(f.cum_tokens_below - reach_base)?;
+    if idx == 0 {
+        None
+    } else {
+        f.tokens.get(idx - 1)
+    }
+}
+
+/// Strictly bounded (~2.10 MiB hard cap) stack-wide multi-scale filter built
+/// lazily after repeated delimited EOF misses so subsequent missing-delimiter
+/// probes avoid rescanning large active frame stacks.
+#[derive(Debug)]
+struct StackDelimFilter {
+    at_letter: bool,
+    collector_serial: Option<u64>,
+    max_serial: u64,
+    depth_zero_only: bool,
+    build_rem_braces: i64,
+    build_total_tokens: usize,
+    chunk_size: usize,
+    max_run_len: usize,
+    max_same_tok_run: usize,
+    false_positive_scans: u8,
+    u8_tables: [Vec<u8>; 3],
+    u8_masks: [usize; 3],
+    bloom_tables: [Vec<u64>; 10],
+    bloom_bit_masks: [usize; 10],
+}
+
+impl StackDelimFilter {
+    fn build(active_frames: &[Frame], collector_serial: Option<u64>, at_letter: bool) -> Self {
+        let (build_total_tokens, build_rem_braces) = frame_range_totals(active_frames);
+        let max_serial = active_frames.last().map_or(0, |f| f.serial);
+        let chunk_size = build_total_tokens.div_ceil(255).max(1);
+        let depth_zero_only = !frames_dip_below_zero(active_frames);
+
+        let mut u8_tables: [Vec<u8>; 3] = Default::default();
+        let mut u8_masks = [0usize; 3];
+        for s in 0..U8_SCALES.len() {
+            let slots = build_total_tokens
+                .saturating_mul(2)
+                .next_power_of_two()
+                .clamp(1_024, U8_MAX_SLOTS[s]);
+            u8_tables[s] = vec![u8::MAX; slots];
+            u8_masks[s] = slots - 1;
+        }
+
+        let mut bloom_tables: [Vec<u64>; 10] = Default::default();
+        let mut bloom_bit_masks = [0usize; 10];
+        for (s, &scale) in BLOOM_SCALES.iter().enumerate() {
+            if scale > build_total_tokens {
+                continue;
+            }
+            let bits = build_total_tokens
+                .saturating_mul(4)
+                .next_power_of_two()
+                .clamp(4_096, BLOOM_MAX_BITS[s]);
+            bloom_tables[s] = vec![0u64; bits / 64];
+            bloom_bit_masks[s] = bits - 1;
+        }
+
+        let mut ring_prefix = vec![0u64; RING_LEN];
+        let mut ring_offset = vec![0usize; RING_LEN];
+        let mut run_len = 0usize;
+        let mut max_run_len = 0usize;
+        let mut same_run = 0usize;
+        let mut prev_tok_hash = 0u64;
+        let mut max_same_tok_run = 0usize;
+        let mut depth = 0usize;
+        let reach_base = active_frames.first().map_or(0, |f| f.cum_tokens_below);
+        let mut upcoming = UpcomingTokens::new(active_frames, at_letter);
+        while let Some(tok) = upcoming.next() {
+            let raw_eof_offset = upcoming.current_eof_offset(reach_base);
+            if depth_zero_only {
+                match tok.as_ref() {
+                    TexToken::BeginGroup => {
+                        depth += 1;
+                        run_len = 0;
+                        same_run = 0;
+                        ring_prefix[0] = 0;
+                        continue;
+                    }
+                    TexToken::EndGroup => {
+                        depth = depth.saturating_sub(1);
+                        run_len = 0;
+                        same_run = 0;
+                        ring_prefix[0] = 0;
+                        continue;
+                    }
+                    _ if depth > 0 => continue,
+                    _ => {}
+                }
+            }
+            let tok_hash = hash_token(tok.as_ref());
+            if same_run == 0 || tok_hash != prev_tok_hash {
+                same_run = 1;
+                prev_tok_hash = tok_hash;
+            } else {
+                same_run += 1;
+            }
+            if same_run > max_same_tok_run {
+                max_same_tok_run = same_run;
+            }
+
+            let prev = ring_prefix[run_len & RING_MASK];
+            let cur = prev.wrapping_mul(ROLL_BASE).wrapping_add(tok_hash);
+            ring_offset[run_len & RING_MASK] = raw_eof_offset;
+            run_len += 1;
+            if run_len > max_run_len {
+                max_run_len = run_len;
+            }
+            ring_prefix[run_len & RING_MASK] = cur;
+
+            for (s, &k) in U8_SCALES.iter().enumerate() {
+                if run_len < k {
+                    break;
+                }
+                let start = run_len - k;
+                let gram = cur.wrapping_sub(ring_prefix[start & RING_MASK].wrapping_mul(U8_POW[s]));
+                let slot = (mix64(gram) as usize) & u8_masks[s];
+                let chunk = (ring_offset[start & RING_MASK] / chunk_size) as u8;
+                u8_tables[s][slot] = chunk;
+            }
+            for (s, &k) in BLOOM_SCALES.iter().enumerate() {
+                if run_len < k {
+                    break;
+                }
+                if bloom_tables[s].is_empty() {
+                    continue;
+                }
+                let start = run_len - k;
+                let gram =
+                    cur.wrapping_sub(ring_prefix[start & RING_MASK].wrapping_mul(BLOOM_POW[s]));
+                let bit = (mix64(gram) as usize) & bloom_bit_masks[s];
+                bloom_tables[s][bit >> 6] |= 1u64 << (bit & 63);
+            }
+        }
+
+        Self {
+            at_letter,
+            collector_serial,
+            max_serial,
+            depth_zero_only,
+            build_rem_braces,
+            build_total_tokens,
+            chunk_size,
+            max_run_len,
+            max_same_tok_run,
+            false_positive_scans: 0,
+            u8_tables,
+            u8_masks,
+            bloom_tables,
+            bloom_bit_masks,
+        }
+    }
+
+    fn may_contain(
+        &self,
+        delimiter: &[TexToken],
+        rem_indexed_tokens: usize,
+        all_same: bool,
+    ) -> bool {
+        if delimiter.is_empty()
+            || rem_indexed_tokens < delimiter.len()
+            || delimiter.len() > self.max_run_len
+            || (all_same && delimiter.len() > self.max_same_tok_run)
+        {
+            return false;
+        }
+        if delimiter.len() == 1 {
+            let slot = (mix64(hash_token(&delimiter[0])) as usize) & self.u8_masks[0];
+            let stored = self.u8_tables[0][slot];
+            let max_valid_chunk = (rem_indexed_tokens - 1) / self.chunk_size;
+            return stored != u8::MAX && (stored as usize) <= max_valid_chunk;
+        }
+
+        // O(1) 1-gram endpoint/midpoint rejection before scanning long delimiters.
+        for start in [0usize, delimiter.len() - 1, delimiter.len() / 2] {
+            let slot = (mix64(hash_token(&delimiter[start])) as usize) & self.u8_masks[0];
+            let stored = self.u8_tables[0][slot];
+            let max_valid_chunk = (rem_indexed_tokens - 1 - start) / self.chunk_size;
+            if stored == u8::MAX || (stored as usize) > max_valid_chunk {
+                return false;
+            }
+        }
+
+        let mut ring = [0u64; RING_LEN];
+        for (j, tok) in delimiter.iter().enumerate() {
+            let tok_hash = hash_token(tok);
+            let prev = ring[j & RING_MASK];
+            let cur = prev.wrapping_mul(ROLL_BASE).wrapping_add(tok_hash);
+            let len_so_far = j + 1;
+            ring[len_so_far & RING_MASK] = cur;
+
+            for (s, &k) in U8_SCALES.iter().enumerate() {
+                if len_so_far < k {
+                    break;
+                }
+                let start = len_so_far - k;
+                let gram = cur.wrapping_sub(ring[start & RING_MASK].wrapping_mul(U8_POW[s]));
+                let slot = (mix64(gram) as usize) & self.u8_masks[s];
+                let stored = self.u8_tables[s][slot];
+                let max_valid_chunk = (rem_indexed_tokens - 1 - start) / self.chunk_size;
+                if stored == u8::MAX || (stored as usize) > max_valid_chunk {
+                    return false;
+                }
+            }
+            for (s, &k) in BLOOM_SCALES.iter().enumerate() {
+                if len_so_far < k {
+                    break;
+                }
+                if self.bloom_tables[s].is_empty() {
+                    continue;
+                }
+                let start = len_so_far - k;
+                let gram = cur.wrapping_sub(ring[start & RING_MASK].wrapping_mul(BLOOM_POW[s]));
+                let bit = (mix64(gram) as usize) & self.bloom_bit_masks[s];
+                if (self.bloom_tables[s][bit >> 6] & (1u64 << (bit & 63))) == 0 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BlockEntry {
+    hash: u32,
+    log_pos: u32,
+}
+
+enum BlockQuery {
+    Found(usize),
+    NotFound,
+    Fallback,
+}
+
+/// Memory-bounded aligned-block inverted index built lazily per delimiter length
+/// band when adversarial fragment-stitching defeats `StackDelimFilter`. Any
+/// brace-free match of length >= 2*B - 1 contains at least one aligned B-token
+/// block, making candidate lookup exact with zero false negatives.
+#[derive(Debug)]
+struct StackBlockIndex {
+    at_letter: bool,
+    collector_serial: Option<u64>,
+    max_serial: u64,
+    depth_zero_only: bool,
+    build_rem_braces: i64,
+    build_total_raw: usize,
+    build_total_log: usize,
+    block_size: usize,
+    block_pow: u64,
+    entries: Vec<BlockEntry>,
+    block_raw_starts: Vec<u32>,
+}
+
+impl StackBlockIndex {
+    fn band_for_len(len: usize) -> Option<usize> {
+        if len >= 511 {
+            Some(3)
+        } else if len >= 127 {
+            Some(2)
+        } else if len >= 31 {
+            Some(1)
+        } else if len >= 7 {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    fn build(
+        active_frames: &[Frame],
+        collector_serial: Option<u64>,
+        at_letter: bool,
+        band_idx: usize,
+    ) -> Option<Self> {
+        let (build_total_raw, build_rem_braces) = frame_range_totals(active_frames);
+        let block_size = BLOCK_SIZES[band_idx];
+        if build_total_raw < block_size
+            || u32::try_from(build_total_raw).is_err()
+            || build_total_raw / block_size > MAX_BLOCK_INDEX_ENTRIES
+        {
+            return None;
+        }
+        let max_serial = active_frames.last().map_or(0, |f| f.serial);
+        let depth_zero_only = !frames_dip_below_zero(active_frames);
+        let reach_base = active_frames.first().map_or(0, |f| f.cum_tokens_below);
+
+        let mut entries = Vec::new();
+        let mut block_raw_starts = Vec::new();
+        let mut upcoming = UpcomingTokens::new(active_frames, at_letter);
+        let mut log_pos = 0usize;
+        let mut depth = 0usize;
+        let mut run_len = 0usize;
+        let mut block_start_log_pos = 0usize;
+        let mut acc_hash = 0u64;
+
+        loop {
+            let pre_rem = upcoming.current_eof_offset(reach_base);
+            let Some(tok) = upcoming.next() else {
+                break;
+            };
+            if at_letter && log_pos.is_multiple_of(block_size) {
+                block_raw_starts.push(pre_rem as u32);
+            }
+            let t = tok.as_ref();
+            let indexable = match t {
+                TexToken::BeginGroup => {
+                    if depth_zero_only {
+                        depth += 1;
+                    }
+                    false
+                }
+                TexToken::EndGroup => {
+                    if depth_zero_only {
+                        depth = depth.saturating_sub(1);
+                    }
+                    false
+                }
+                _ => !depth_zero_only || depth == 0,
+            };
+            if !indexable {
+                run_len = 0;
+                acc_hash = 0;
+            } else {
+                if run_len == 0 {
+                    block_start_log_pos = log_pos;
+                    acc_hash = 0;
+                }
+                acc_hash = acc_hash.wrapping_mul(ROLL_BASE).wrapping_add(hash_token(t));
+                run_len += 1;
+                if run_len == block_size {
+                    entries.push(BlockEntry {
+                        hash: (mix64(acc_hash) >> 32) as u32,
+                        log_pos: block_start_log_pos as u32,
+                    });
+                    run_len = 0;
+                }
+            }
+            log_pos += 1;
+        }
+
+        entries.sort_unstable_by_key(|e| (e.hash, e.log_pos));
+
+        Some(Self {
+            at_letter,
+            collector_serial,
+            max_serial,
+            depth_zero_only,
+            build_rem_braces,
+            build_total_raw,
+            build_total_log: log_pos,
+            block_size,
+            block_pow: BLOCK_POW[band_idx],
+            entries,
+            block_raw_starts,
+        })
+    }
+
+    fn block_range(&self, h: u32) -> (usize, usize) {
+        let lo = self.entries.partition_point(|e| e.hash < h);
+        let hi = lo + self.entries[lo..].partition_point(|e| e.hash == h);
+        (lo, hi)
+    }
+
+    fn probe_window(&self, sub: &[TexToken]) -> (usize, Vec<(usize, usize)>) {
+        let b = self.block_size;
+        let mut prefix = Vec::with_capacity(sub.len() + 1);
+        prefix.push(0u64);
+        let mut acc = 0u64;
+        for tok in sub {
+            acc = acc.wrapping_mul(ROLL_BASE).wrapping_add(hash_token(tok));
+            prefix.push(acc);
+        }
+        let mut total = 0usize;
+        let mut ranges = Vec::with_capacity(b);
+        for j in 0..b {
+            let gram = prefix[j + b].wrapping_sub(prefix[j].wrapping_mul(self.block_pow));
+            let h = (mix64(gram) >> 32) as u32;
+            let range = self.block_range(h);
+            total = total.saturating_add(range.1 - range.0);
+            ranges.push(range);
+        }
+        (total, ranges)
+    }
+
+    fn query(
+        &self,
+        indexed_frames: &[Frame],
+        rem_indexed_tokens: usize,
+        delimiter: &[TexToken],
+    ) -> BlockQuery {
+        let b = self.block_size;
+        let win_len = 2 * b - 1;
+        if delimiter.len() < win_len {
+            return BlockQuery::Fallback;
+        }
+        if self.entries.is_empty() {
+            return BlockQuery::NotFound;
+        }
+
+        let reach_base = indexed_frames.first().map_or(0, |f| f.cum_tokens_below);
+        let current_top_log_pos = if !self.at_letter {
+            let Some(pos) = self.build_total_raw.checked_sub(rem_indexed_tokens) else {
+                return BlockQuery::Fallback;
+            };
+            pos
+        } else {
+            let b_top = self
+                .block_raw_starts
+                .partition_point(|&r| (r as usize) > rem_indexed_tokens);
+            if b_top < self.block_raw_starts.len()
+                && self.block_raw_starts[b_top] as usize == rem_indexed_tokens
+            {
+                b_top * b
+            } else {
+                let (target_rem, target_log_pos) = if b_top < self.block_raw_starts.len() {
+                    (self.block_raw_starts[b_top] as usize, b_top * b)
+                } else {
+                    (0, self.build_total_log)
+                };
+                let mut probe = UpcomingTokens::new(indexed_frames, true);
+                let mut k = 0usize;
+                loop {
+                    let cur_rem = probe.current_eof_offset(reach_base);
+                    if cur_rem == target_rem {
+                        break;
+                    }
+                    if cur_rem < target_rem || k >= b || probe.next().is_none() {
+                        return BlockQuery::Fallback;
+                    }
+                    k += 1;
+                }
+                let Some(pos) = target_log_pos.checked_sub(k) else {
+                    return BlockQuery::Fallback;
+                };
+                pos
+            }
+        };
+
+        if current_top_log_pos + delimiter.len() > self.build_total_log {
+            return BlockQuery::NotFound;
+        }
+
+        let mut best_w = 0usize;
+        let (mut best_total, mut best_ranges) = self.probe_window(&delimiter[..win_len]);
+        if best_total > 16 && delimiter.len() > win_len {
+            let w_end = delimiter.len() - win_len;
+            let (end_total, end_ranges) = self.probe_window(&delimiter[w_end..w_end + win_len]);
+            if end_total < best_total {
+                best_w = w_end;
+                best_total = end_total;
+                best_ranges = end_ranges;
+            }
+            if best_total > 16 && w_end > 1 {
+                let w_mid = w_end / 2;
+                let (mid_total, mid_ranges) = self.probe_window(&delimiter[w_mid..w_mid + win_len]);
+                if mid_total < best_total {
+                    best_w = w_mid;
+                    best_total = mid_total;
+                    best_ranges = mid_ranges;
+                }
+            }
+        }
+        if best_total > 64 && delimiter.len() <= 65_536 {
+            let num_grams = delimiter.len() - b + 1;
+            let mut counts = Vec::with_capacity(num_grams);
+            let mut ring = vec![0u64; b + 1];
+            let mut acc = 0u64;
+            for (idx, tok) in delimiter.iter().enumerate() {
+                acc = acc.wrapping_mul(ROLL_BASE).wrapping_add(hash_token(tok));
+                ring[(idx + 1) % (b + 1)] = acc;
+                if idx + 1 >= b {
+                    let prev = ring[(idx + 1 - b) % (b + 1)];
+                    let gram = acc.wrapping_sub(prev.wrapping_mul(self.block_pow));
+                    let h = (mix64(gram) >> 32) as u32;
+                    let r = self.block_range(h);
+                    counts.push(r.1 - r.0);
+                }
+            }
+            let mut cur_sum: usize = counts[..b].iter().sum();
+            best_w = 0;
+            best_total = cur_sum;
+            for w in 1..=(num_grams - b) {
+                cur_sum = cur_sum + counts[w + b - 1] - counts[w - 1];
+                if cur_sum < best_total {
+                    best_total = cur_sum;
+                    best_w = w;
+                    if best_total == 0 {
+                        break;
+                    }
+                }
+            }
+            if best_total > 0 && best_total <= MAX_BLOCK_CANDIDATES {
+                (_, best_ranges) = self.probe_window(&delimiter[best_w..best_w + win_len]);
+            }
+        }
+
+        if best_total == 0 {
+            return BlockQuery::NotFound;
+        }
+        if best_total > MAX_BLOCK_CANDIDATES {
+            return BlockQuery::Fallback;
+        }
+
+        let mut cands = Vec::with_capacity(best_total);
+        for (j, (lo, hi)) in best_ranges.into_iter().enumerate() {
+            let off = best_w + j;
+            for e in &self.entries[lo..hi] {
+                let log_pos = e.log_pos as usize;
+                if log_pos < off {
+                    continue;
+                }
+                let cand = log_pos - off;
+                if cand >= current_top_log_pos && cand + delimiter.len() <= self.build_total_log {
+                    cands.push(cand);
+                }
+            }
+        }
+        cands.sort_unstable();
+        cands.dedup();
+
+        for cand in cands {
+            let matched = if !self.at_letter {
+                let cand_rem = self.build_total_raw - cand;
+                if raw_token_at(indexed_frames, reach_base, cand_rem - (delimiter.len() - 1))
+                    != Some(&delimiter[delimiter.len() - 1])
+                    || raw_token_at(indexed_frames, reach_base, cand_rem) != Some(&delimiter[0])
+                    || raw_token_at(indexed_frames, reach_base, cand_rem - delimiter.len() / 2)
+                        != Some(&delimiter[delimiter.len() / 2])
+                {
+                    false
+                } else {
+                    UpcomingTokens::at_eof_remaining(indexed_frames, reach_base, cand_rem, false)
+                        .take(delimiter.len())
+                        .eq(delimiter.iter().map(Cow::Borrowed))
+                }
+            } else {
+                let bi = cand / b;
+                let block_start = bi * b;
+                if block_start >= current_top_log_pos {
+                    let rem = self.block_raw_starts[bi] as usize;
+                    UpcomingTokens::at_eof_remaining(indexed_frames, reach_base, rem, true)
+                        .skip(cand - block_start)
+                        .take(delimiter.len())
+                        .eq(delimiter.iter().map(Cow::Borrowed))
+                } else {
+                    UpcomingTokens::new(indexed_frames, true)
+                        .skip(cand - current_top_log_pos)
+                        .take(delimiter.len())
+                        .eq(delimiter.iter().map(Cow::Borrowed))
+                }
+            };
+            if matched {
+                if self.depth_zero_only {
+                    return BlockQuery::Found(cand - current_top_log_pos);
+                }
+                return BlockQuery::Fallback;
+            }
+        }
+
+        BlockQuery::NotFound
+    }
+}
+
 fn kmp_prefix_table(pattern: &[TexToken]) -> Vec<usize> {
     let mut lps = vec![0usize; pattern.len()];
     let mut prefix = 0usize;
@@ -362,6 +1167,22 @@ fn kmp_prefix_table(pattern: &[TexToken]) -> Vec<usize> {
         }
     }
     lps
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum DelimKey {
+    Id(u64),
+    Char(char),
+}
+
+/// Memoized EOF miss for a delimited match or character closing check over all
+/// frames with `serial <= max_serial` up to `collector_serial`.
+#[derive(Debug)]
+struct DelimMiss {
+    at_letter: bool,
+    collector_serial: Option<u64>,
+    max_serial: u64,
+    valid_for_rem_braces: Option<i64>,
 }
 
 /// A name refused within an expansion: from level `from` on, as long as the
@@ -435,6 +1256,20 @@ pub(crate) struct Frame {
     pub(crate) place: Place,
     /// Frames pushed later have higher serial numbers.
     serial: u64,
+    /// Net brace balance (`{` = +1, `}` = -1) of `tokens`.
+    net_braces: i64,
+    /// Cumulative token count across all frames strictly below this frame.
+    cum_tokens_below: usize,
+    /// Cumulative net brace balance across all frames strictly below this frame.
+    cum_braces_below: i64,
+    /// Minimum running brace balance reached from the top of this frame when unstarted.
+    min_brace_from_top: i64,
+    /// Bottom frame index of the contiguous unstarted run containing this frame.
+    brace_run_base: usize,
+    /// Maximum `(cum_braces_below + net_braces) - min_brace_from_top` across `brace_run_base..=self`.
+    brace_run_peak: i64,
+    /// Lazy brace index built only after an unclosed `{...}` scan reaches EOF.
+    brace_index: Option<BraceIndex>,
     /// A token has been read from it.
     started: bool,
     /// Index of the frame that stands for the expansion this frame belongs
@@ -507,6 +1342,15 @@ pub(crate) struct InputStack {
     pub(crate) refused_remaining: usize,
     /// Whether `\expandafter` should also drain its undone target's arguments.
     pub(crate) refused_eat_all: bool,
+    /// Bounded EOF-miss cache for delimited scans.
+    delim_eof_misses: HashMap<DelimKey, DelimMiss>,
+    delim_eof_order: VecDeque<DelimKey>,
+    /// Memory-bounded stack-wide multi-scale filter for delimited scans.
+    delim_filter: Option<StackDelimFilter>,
+    delim_miss_scans: u8,
+    /// Lazy exact aligned-block indexes by delimiter length band (`B = 4, 16, 64, 256`).
+    delim_blocks: [Option<StackBlockIndex>; 4],
+    delim_block_fp_scans: [u8; 4],
     /// The token limit was exceeded: undo back to the checkpoint.
     pub(crate) exceeded: bool,
     /// ... by a runaway recursion.
@@ -556,6 +1400,12 @@ impl InputStack {
             undone_tokens: 0,
             refused_remaining: 0,
             refused_eat_all: false,
+            delim_eof_misses: HashMap::new(),
+            delim_eof_order: VecDeque::new(),
+            delim_filter: None,
+            delim_miss_scans: 0,
+            delim_blocks: Default::default(),
+            delim_block_fp_scans: [0; 4],
             exceeded: false,
             runaway: false,
             refusing: false,
@@ -576,17 +1426,49 @@ impl InputStack {
     }
 
     fn push_frame(&mut self, mut tokens: Vec<TexToken>, place: Place, owner: Option<usize>) {
+        let mut net_braces = 0i64;
+        let mut min_brace_from_top = 0i64;
+        for tok in &tokens {
+            match tok {
+                TexToken::BeginGroup => net_braces += 1,
+                TexToken::EndGroup => {
+                    net_braces -= 1;
+                    if net_braces < min_brace_from_top {
+                        min_brace_from_top = net_braces;
+                    }
+                }
+                _ => {}
+            }
+        }
         tokens.reverse();
+        let (cum_tokens_below, cum_braces_below) = self.frames.last().map_or((0, 0), |prev| {
+            (
+                prev.cum_tokens_below + prev.tokens.len(),
+                prev.cum_braces_below + prev.net_braces,
+            )
+        });
         let live = owner.is_some() && !tokens.is_empty();
         self.live += usize::from(live);
         if let Some(src) = &place.src {
             src.pending.set(src.pending.get() + tokens.len());
         }
         let index = self.frames.len();
+        let peak = (cum_braces_below + net_braces) - min_brace_from_top;
+        let (brace_run_base, brace_run_peak) = match self.frames.last() {
+            Some(prev) if !prev.started => (prev.brace_run_base, prev.brace_run_peak.max(peak)),
+            _ => (index, peak),
+        };
         self.frames.push(Frame {
             tokens,
             place,
             serial: self.next_serial,
+            net_braces,
+            cum_tokens_below,
+            cum_braces_below,
+            min_brace_from_top,
+            brace_run_base,
+            brace_run_peak,
+            brace_index: None,
             started: false,
             owner: owner.unwrap_or(index),
             origin: false,
@@ -681,6 +1563,9 @@ impl InputStack {
             self.collectors += 1;
             self.live += usize::from(!frame.live);
             frame.live = true;
+            frame.brace_run_base = owner;
+            frame.brace_run_peak =
+                (frame.cum_braces_below + frame.net_braces) - frame.min_brace_from_top;
         }
         frame.origin = true;
         frame.collect = collect;
@@ -984,6 +1869,65 @@ impl InputStack {
         std::mem::take(&mut self.refused_remaining)
     }
 
+    fn clear_eof_misses(&mut self) {
+        self.delim_eof_misses.clear();
+        self.delim_eof_order.clear();
+        self.delim_filter = None;
+        self.delim_miss_scans = 0;
+        self.delim_blocks = Default::default();
+        self.delim_block_fp_scans = [0; 4];
+    }
+
+    fn retain_delim_caches(&mut self, keep_at_letter: bool) {
+        if self
+            .delim_filter
+            .as_ref()
+            .is_some_and(|f| f.at_letter != keep_at_letter)
+        {
+            self.delim_filter = None;
+            self.delim_miss_scans = 0;
+        }
+        for (band, slot) in self.delim_blocks.iter_mut().enumerate() {
+            if slot.as_ref().is_some_and(|b| b.at_letter != keep_at_letter) {
+                *slot = None;
+                self.delim_block_fp_scans[band] = 0;
+            }
+        }
+        self.delim_eof_misses
+            .retain(|_, m| m.at_letter == keep_at_letter);
+        let misses = &self.delim_eof_misses;
+        self.delim_eof_order.retain(|k| misses.contains_key(k));
+    }
+
+    fn record_delim_miss(&mut self, key: DelimKey, miss: DelimMiss) {
+        Self::insert_delim_miss(
+            &mut self.delim_eof_misses,
+            &mut self.delim_eof_order,
+            key,
+            miss,
+        );
+    }
+
+    fn insert_delim_miss(
+        misses: &mut HashMap<DelimKey, DelimMiss>,
+        order: &mut VecDeque<DelimKey>,
+        key: DelimKey,
+        miss: DelimMiss,
+    ) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) = misses.entry(key) {
+            e.insert(miss);
+            return;
+        }
+        while misses.len() >= MAX_DELIM_EOF_MISSES {
+            let Some(old) = order.pop_front() else {
+                break;
+            };
+            misses.remove(&old);
+        }
+        order.push_back(key);
+        misses.insert(key, miss);
+    }
+
     fn clear_undone(&mut self, generation: u64) {
         self.undone.clear();
         self.undone_entries = 0;
@@ -1051,6 +1995,7 @@ impl InputStack {
             }
         }
         self.runaway = false;
+        self.clear_eof_misses();
         self.push_leveled(log);
         self.commit(checkpoint, None);
         self.refusing = true;
@@ -1088,7 +2033,7 @@ impl InputStack {
     /// The tokens that will be read next, with their places, up to the end
     /// of the input or of a collecting frame.
     fn upcoming(&self) -> impl Iterator<Item = (&TexToken, &Place)> + '_ {
-        let reach = self.active_reach();
+        let (reach, _) = self.active_reach();
         self.frames[reach..]
             .iter()
             .rev()
@@ -1165,6 +2110,17 @@ fn at_letter_glue_span(tokens: &[TexToken], idx: usize) -> Option<(usize, String
     Some((start, suffix))
 }
 
+fn would_split_at_letter(popped: &TexToken, next_in_frame: Option<&TexToken>) -> bool {
+    let (TexToken::ControlSeq(name), Some(next)) = (popped, next_in_frame) else {
+        return false;
+    };
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphabetic() || b == b'@') {
+        return false;
+    }
+    matches!(next, TexToken::Char('@'))
+        || (name.ends_with('@') && matches!(next, TexToken::Char(c) if c.is_ascii_alphabetic()))
+}
+
 fn next_glued_token<'a>(
     tokens: &'a [TexToken],
     idx: &mut usize,
@@ -1209,6 +2165,50 @@ impl<'a> UpcomingTokens<'a> {
             idx,
             at_letter,
         }
+    }
+
+    fn at_eof_remaining(
+        frames: &'a [Frame],
+        reach_base: usize,
+        rem: usize,
+        at_letter: bool,
+    ) -> Self {
+        if rem == 0 || frames.is_empty() {
+            return Self {
+                frames,
+                frame_rev: frames.len(),
+                idx: 0,
+                at_letter,
+            };
+        }
+        let fi =
+            frames.partition_point(|f| (f.cum_tokens_below - reach_base) + f.tokens.len() < rem);
+        if fi >= frames.len() {
+            return Self {
+                frames,
+                frame_rev: frames.len(),
+                idx: 0,
+                at_letter,
+            };
+        }
+        let f = &frames[fi];
+        let idx = rem
+            .saturating_sub(f.cum_tokens_below - reach_base)
+            .min(f.tokens.len());
+        Self {
+            frames,
+            frame_rev: frames.len() - 1 - fi,
+            idx,
+            at_letter,
+        }
+    }
+
+    fn current_eof_offset(&self, reach_base: usize) -> usize {
+        if self.frame_rev >= self.frames.len() {
+            return 0;
+        }
+        let frame_idx = self.frames.len() - 1 - self.frame_rev;
+        (self.frames[frame_idx].cum_tokens_below - reach_base) + self.idx
     }
 }
 
@@ -1272,68 +2272,358 @@ impl InputStack {
         if let Some(TexToken::ControlSeq(name)) = frame.tokens.last_mut() {
             name.push_str(&suffix);
         }
+        self.retain_delim_caches(true);
     }
 
-    fn active_reach(&self) -> usize {
+    fn active_reach(&self) -> (usize, Option<u64>) {
         if self.collectors == 0 {
-            return 0;
+            return (0, None);
         }
-        self.frames
-            .iter()
-            .rposition(|f| f.collect.is_some())
-            .unwrap_or(0)
+        match self.frames.iter().rposition(|f| f.collect.is_some()) {
+            Some(idx) => (idx, Some(self.frames[idx].serial)),
+            None => (0, None),
+        }
     }
 
     /// Iterate over readable upcoming tokens (up to any collecting frame
     /// boundary) without mutating stack state or logs.
     pub(crate) fn upcoming_tokens(&self) -> UpcomingTokens<'_> {
-        let reach = self.active_reach();
+        let (reach, _) = self.active_reach();
         UpcomingTokens::new(&self.frames[reach..], self.at_letter)
     }
 
     /// Find the token offset (at brace depth 0) where `delimiter` next occurs
-    /// before EOF or a collecting frame without consuming input.
-    pub(crate) fn find_delimited_match(&self, delimiter: &[TexToken]) -> Option<usize> {
+    /// before EOF or a collecting frame, memoizing EOF misses so repeated missing
+    /// delimiters stay linear across the whole document.
+    pub(crate) fn find_delimited_match_compiled(
+        &mut self,
+        delimiter: &[TexToken],
+        compiled: Option<&CompiledDelim>,
+    ) -> Option<usize> {
         if delimiter.is_empty() {
             return None;
         }
-        let brace_free = !delimiter
-            .iter()
-            .any(|t| matches!(t, TexToken::BeginGroup | TexToken::EndGroup));
+        let (reach, collector_serial) = self.active_reach();
+        let active_frames = &self.frames[reach..];
+        let total_max_serial = active_frames.last().map_or(0, |f| f.serial);
+        let (total_active_tokens, total_rem_braces) = frame_range_totals(active_frames);
+        if total_active_tokens < delimiter.len() {
+            return None;
+        }
+
+        let key = compiled.map(|c| DelimKey::Id(c.id)).or(match delimiter {
+            [TexToken::Char(ch)] => Some(DelimKey::Char(*ch)),
+            _ => None,
+        });
+
+        let mut scan_start_cap: Option<usize> = None;
+        if let Some(miss) = key
+            .and_then(|k| self.delim_eof_misses.get(&k))
+            .filter(|m| m.at_letter == self.at_letter && m.collector_serial == collector_serial)
+        {
+            let split = active_frames.partition_point(|f| f.serial <= miss.max_serial);
+            let (_, cached_rem_braces) = frame_range_totals(&active_frames[..split]);
+            let (fresh_tokens, _) = frame_range_totals(&active_frames[split..]);
+            if miss.valid_for_rem_braces.is_none()
+                || miss.valid_for_rem_braces == Some(cached_rem_braces)
+            {
+                if fresh_tokens == 0 {
+                    return None;
+                }
+                scan_start_cap = Some(fresh_tokens);
+            }
+        }
+
+        let brace_free = compiled.map_or_else(
+            || {
+                !delimiter
+                    .iter()
+                    .any(|t| matches!(t, TexToken::BeginGroup | TexToken::EndGroup))
+            },
+            |c| c.brace_free,
+        );
+
+        let mut filter_applicable = false;
+        if scan_start_cap.is_none() {
+            if let Some(filter) = self.delim_filter.as_ref().filter(|f| {
+                brace_free
+                    && f.at_letter == self.at_letter
+                    && f.collector_serial == collector_serial
+            }) {
+                let split = active_frames.partition_point(|f| f.serial <= filter.max_serial);
+                let (rem_indexed_tokens, cached_rem_braces) =
+                    frame_range_totals(&active_frames[..split]);
+                let (fresh_tokens, _) = frame_range_totals(&active_frames[split..]);
+                if !filter.depth_zero_only || cached_rem_braces == filter.build_rem_braces {
+                    filter_applicable = true;
+                    let all_same = compiled.map_or_else(
+                        || delimiter.windows(2).all(|w| w[0] == w[1]),
+                        |c| c.all_same,
+                    );
+                    if !filter.may_contain(delimiter, rem_indexed_tokens, all_same) {
+                        let miss = DelimMiss {
+                            at_letter: self.at_letter,
+                            collector_serial,
+                            max_serial: filter.max_serial,
+                            valid_for_rem_braces: filter
+                                .depth_zero_only
+                                .then_some(filter.build_rem_braces),
+                        };
+                        if let Some(k) = key {
+                            Self::insert_delim_miss(
+                                &mut self.delim_eof_misses,
+                                &mut self.delim_eof_order,
+                                k,
+                                miss,
+                            );
+                        }
+                        if fresh_tokens == 0 {
+                            return None;
+                        }
+                        scan_start_cap = Some(fresh_tokens);
+                    }
+                }
+            }
+        }
+
+        let band_idx = if brace_free {
+            StackBlockIndex::band_for_len(delimiter.len())
+        } else {
+            None
+        };
+        let mut next_block_band = band_idx;
+        let mut fell_back_from_block = false;
+        if scan_start_cap.is_none() {
+            if let Some(start_band) = band_idx {
+                for band in (0..=start_band).rev() {
+                    let Some(block_idx) = self.delim_blocks[band].as_ref().filter(|b| {
+                        b.at_letter == self.at_letter && b.collector_serial == collector_serial
+                    }) else {
+                        continue;
+                    };
+                    let split = active_frames.partition_point(|f| f.serial <= block_idx.max_serial);
+                    let (rem_indexed_tokens, cached_rem_braces) =
+                        frame_range_totals(&active_frames[..split]);
+                    let (fresh_tokens, _) = frame_range_totals(&active_frames[split..]);
+                    if block_idx.depth_zero_only && cached_rem_braces != block_idx.build_rem_braces
+                    {
+                        continue;
+                    }
+                    if fresh_tokens == 0 {
+                        match block_idx.query(
+                            &active_frames[..split],
+                            rem_indexed_tokens,
+                            delimiter,
+                        ) {
+                            BlockQuery::Found(pos) => return Some(pos),
+                            BlockQuery::NotFound => {
+                                if let Some(k) = key {
+                                    Self::insert_delim_miss(
+                                        &mut self.delim_eof_misses,
+                                        &mut self.delim_eof_order,
+                                        k,
+                                        DelimMiss {
+                                            at_letter: self.at_letter,
+                                            collector_serial,
+                                            max_serial: block_idx.max_serial,
+                                            valid_for_rem_braces: block_idx
+                                                .depth_zero_only
+                                                .then_some(block_idx.build_rem_braces),
+                                        },
+                                    );
+                                }
+                                return None;
+                            }
+                            BlockQuery::Fallback => {
+                                fell_back_from_block = true;
+                                if next_block_band == Some(band) {
+                                    next_block_band = band.checked_sub(1);
+                                }
+                            }
+                        }
+                    } else {
+                        let reach_base = active_frames[0].cum_tokens_below;
+                        let mut lps_owned = None;
+                        let lps = match compiled {
+                            Some(c) => c.lps(delimiter),
+                            None => lps_owned.get_or_insert_with(|| kmp_prefix_table(delimiter)),
+                        };
+                        let mut upcoming = UpcomingTokens::new(active_frames, self.at_letter);
+                        let mut depth = 0usize;
+                        let mut matched = 0usize;
+                        let mut pos = 0usize;
+                        let mut fresh_logical = None;
+                        let mut split_entry_depth = None;
+                        while let Some(tok) = {
+                            if fresh_logical.is_none()
+                                && upcoming.current_eof_offset(reach_base) <= rem_indexed_tokens
+                            {
+                                fresh_logical = Some(pos);
+                                split_entry_depth = Some(depth);
+                            }
+                            if fresh_logical.is_some_and(|cap| pos.saturating_sub(matched) >= cap) {
+                                None
+                            } else {
+                                upcoming.next()
+                            }
+                        } {
+                            let t = tok.as_ref();
+                            if depth > 0 || matches!(t, TexToken::BeginGroup | TexToken::EndGroup) {
+                                matched = 0;
+                                match t {
+                                    TexToken::BeginGroup => depth += 1,
+                                    TexToken::EndGroup => depth = depth.saturating_sub(1),
+                                    _ => {}
+                                }
+                                pos += 1;
+                                continue;
+                            }
+                            while matched > 0 && *t != delimiter[matched] {
+                                matched = lps[matched - 1];
+                            }
+                            if fresh_logical.is_some_and(|cap| pos.saturating_sub(matched) >= cap) {
+                                break;
+                            }
+                            if *t == delimiter[matched] {
+                                matched += 1;
+                                if matched == delimiter.len() {
+                                    return Some(pos + 1 - delimiter.len());
+                                }
+                            }
+                            pos += 1;
+                        }
+                        let fresh_len = fresh_logical.unwrap_or(pos);
+                        let entry_depth = split_entry_depth.unwrap_or(depth);
+                        if entry_depth > 0 && block_idx.depth_zero_only {
+                            return None;
+                        }
+                        if entry_depth == 0 {
+                            match block_idx.query(
+                                &active_frames[..split],
+                                rem_indexed_tokens,
+                                delimiter,
+                            ) {
+                                BlockQuery::Found(rel) => return Some(fresh_len + rel),
+                                BlockQuery::NotFound => {
+                                    if let Some(k) = key {
+                                        Self::insert_delim_miss(
+                                            &mut self.delim_eof_misses,
+                                            &mut self.delim_eof_order,
+                                            k,
+                                            DelimMiss {
+                                                at_letter: self.at_letter,
+                                                collector_serial,
+                                                max_serial: block_idx.max_serial,
+                                                valid_for_rem_braces: block_idx
+                                                    .depth_zero_only
+                                                    .then_some(block_idx.build_rem_braces),
+                                            },
+                                        );
+                                    }
+                                    return None;
+                                }
+                                BlockQuery::Fallback => {
+                                    fell_back_from_block = true;
+                                    if next_block_band == Some(band) {
+                                        next_block_band = band.checked_sub(1);
+                                    }
+                                }
+                            }
+                        } else {
+                            next_block_band = None;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if scan_start_cap == Some(1) && !self.at_letter && !active_frames.is_empty() {
+            let reach_base = active_frames[0].cum_tokens_below;
+            if raw_token_at(active_frames, reach_base, total_active_tokens) != Some(&delimiter[0])
+                || (delimiter.len() > 1
+                    && raw_token_at(
+                        active_frames,
+                        reach_base,
+                        total_active_tokens + 1 - delimiter.len(),
+                    ) != Some(&delimiter[delimiter.len() - 1]))
+            {
+                return None;
+            }
+        }
+
+        let mut seen_anywhere = false;
+        let mut dipped_below_zero = false;
 
         if delimiter.len() == 1 {
             let target = &delimiter[0];
             let mut depth = 0usize;
             for (pos, tok) in self.upcoming_tokens().enumerate() {
-                if depth == 0 && tok.as_ref() == target {
-                    return Some(pos);
+                if scan_start_cap.is_some_and(|cap| pos >= cap) {
+                    return None;
+                }
+                if tok.as_ref() == target {
+                    if depth == 0 {
+                        return Some(pos);
+                    }
+                    seen_anywhere = true;
                 }
                 match tok.as_ref() {
                     TexToken::BeginGroup => depth += 1,
-                    TexToken::EndGroup => depth = depth.saturating_sub(1),
+                    TexToken::EndGroup => {
+                        if depth == 0 {
+                            dipped_below_zero = true;
+                        } else {
+                            depth -= 1;
+                        }
+                    }
                     _ => {}
                 }
             }
-            return None;
-        }
-
-        let lps = kmp_prefix_table(delimiter);
-        if brace_free {
+        } else if brace_free {
+            let mut lps_owned = None;
+            let lps = match compiled {
+                Some(c) => c.lps(delimiter),
+                None => lps_owned.get_or_insert_with(|| kmp_prefix_table(delimiter)),
+            };
             let mut depth = 0usize;
             let mut matched = 0usize;
+            let mut matched_any = 0usize;
             for (pos, tok) in self.upcoming_tokens().enumerate() {
+                if scan_start_cap.is_some_and(|cap| pos.saturating_sub(matched) >= cap) {
+                    return None;
+                }
                 let t = tok.as_ref();
+                while matched_any > 0 && *t != delimiter[matched_any] {
+                    matched_any = lps[matched_any - 1];
+                }
+                if *t == delimiter[matched_any] {
+                    matched_any += 1;
+                    if matched_any == delimiter.len() {
+                        seen_anywhere = true;
+                        matched_any = lps[matched_any - 1];
+                    }
+                }
                 if depth > 0 || matches!(t, TexToken::BeginGroup | TexToken::EndGroup) {
                     matched = 0;
                     match t {
                         TexToken::BeginGroup => depth += 1,
-                        TexToken::EndGroup => depth = depth.saturating_sub(1),
+                        TexToken::EndGroup => {
+                            if depth == 0 {
+                                dipped_below_zero = true;
+                            } else {
+                                depth -= 1;
+                            }
+                        }
                         _ => {}
                     }
                     continue;
                 }
                 while matched > 0 && *t != delimiter[matched] {
                     matched = lps[matched - 1];
+                }
+                if scan_start_cap.is_some_and(|cap| pos.saturating_sub(matched) >= cap) {
+                    return None;
                 }
                 if *t == delimiter[matched] {
                     matched += 1;
@@ -1342,56 +2632,171 @@ impl InputStack {
                     }
                 }
             }
-            return None;
-        }
-
-        let mut net_braces = 0i64;
-        let mut min_brace = 0i64;
-        for tok in delimiter {
-            match tok {
-                TexToken::BeginGroup => net_braces += 1,
-                TexToken::EndGroup => {
-                    net_braces -= 1;
-                    if net_braces < min_brace {
-                        min_brace = net_braces;
+        } else {
+            let mut lps_owned = None;
+            let lps = match compiled {
+                Some(c) => c.lps(delimiter),
+                None => lps_owned.get_or_insert_with(|| kmp_prefix_table(delimiter)),
+            };
+            let (net_braces, min_brace) = match compiled {
+                Some(c) => (c.net_braces, c.min_brace),
+                None => {
+                    let mut net = 0i64;
+                    let mut min_b = 0i64;
+                    for tok in delimiter {
+                        match tok {
+                            TexToken::BeginGroup => net += 1,
+                            TexToken::EndGroup => {
+                                net -= 1;
+                                if net < min_b {
+                                    min_b = net;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    (net, min_b)
+                }
+            };
+            let mut depth_ring = if min_brace < 0 {
+                vec![0usize; delimiter.len()]
+            } else {
+                Vec::new()
+            };
+            let mut depth = 0usize;
+            let mut matched = 0usize;
+            for (pos, tok) in self.upcoming_tokens().enumerate() {
+                if scan_start_cap.is_some_and(|cap| pos.saturating_sub(matched) >= cap) {
+                    return None;
+                }
+                let t = tok.as_ref();
+                if min_brace < 0 {
+                    depth_ring[pos % delimiter.len()] = depth;
+                }
+                match t {
+                    TexToken::BeginGroup => depth += 1,
+                    TexToken::EndGroup => {
+                        if depth == 0 {
+                            dipped_below_zero = true;
+                        } else {
+                            depth -= 1;
+                        }
+                    }
+                    _ => {}
+                }
+                while matched > 0 && *t != delimiter[matched] {
+                    matched = lps[matched - 1];
+                }
+                if scan_start_cap.is_some_and(|cap| pos.saturating_sub(matched) >= cap) {
+                    return None;
+                }
+                if *t == delimiter[matched] {
+                    matched += 1;
+                    if matched == delimiter.len() {
+                        let start = pos + 1 - delimiter.len();
+                        let at_depth_zero = if min_brace >= 0 {
+                            (depth as i64) == net_braces
+                        } else {
+                            depth_ring[start % delimiter.len()] == 0
+                        };
+                        if at_depth_zero {
+                            return Some(start);
+                        }
+                        seen_anywhere = true;
+                        matched = lps[matched - 1];
                     }
                 }
-                _ => {}
             }
         }
-        let mut depth_ring = if min_brace < 0 {
-            vec![0usize; delimiter.len()]
-        } else {
-            Vec::new()
-        };
-        let mut depth = 0usize;
-        let mut matched = 0usize;
-        for (pos, tok) in self.upcoming_tokens().enumerate() {
-            let t = tok.as_ref();
-            if min_brace < 0 {
-                depth_ring[pos % delimiter.len()] = depth;
+
+        if scan_start_cap.is_none() {
+            if let Some(k) = key.filter(|_| !seen_anywhere || !dipped_below_zero) {
+                Self::insert_delim_miss(
+                    &mut self.delim_eof_misses,
+                    &mut self.delim_eof_order,
+                    k,
+                    DelimMiss {
+                        at_letter: self.at_letter,
+                        collector_serial,
+                        max_serial: total_max_serial,
+                        valid_for_rem_braces: seen_anywhere.then_some(total_rem_braces),
+                    },
+                );
             }
-            match t {
-                TexToken::BeginGroup => depth += 1,
-                TexToken::EndGroup => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-            while matched > 0 && *t != delimiter[matched] {
-                matched = lps[matched - 1];
-            }
-            if *t == delimiter[matched] {
-                matched += 1;
-                if matched == delimiter.len() {
-                    let start = pos + 1 - delimiter.len();
-                    let at_depth_zero = if min_brace >= 0 {
-                        (depth as i64) == net_braces
-                    } else {
-                        depth_ring[start % delimiter.len()] == 0
-                    };
-                    if at_depth_zero {
-                        return Some(start);
+            if total_active_tokens >= DELIM_INDEX_MIN_LEN {
+                let filter_ok = self.delim_filter.as_ref().is_some_and(|f| {
+                    if f.collector_serial != collector_serial || f.at_letter != self.at_letter {
+                        return false;
                     }
-                    matched = lps[matched - 1];
+                    if !f.depth_zero_only {
+                        return true;
+                    }
+                    let split = active_frames.partition_point(|fr| fr.serial <= f.max_serial);
+                    let (_, cached_rem_braces) = frame_range_totals(&active_frames[..split]);
+                    cached_rem_braces == f.build_rem_braces
+                });
+                if !filter_ok {
+                    self.delim_miss_scans = self.delim_miss_scans.saturating_add(1);
+                    if self.delim_miss_scans >= DELIM_INDEX_BUILD_MISSES {
+                        self.delim_filter = Some(StackDelimFilter::build(
+                            &self.frames[reach..],
+                            collector_serial,
+                            self.at_letter,
+                        ));
+                        self.delim_miss_scans = 0;
+                        self.delim_block_fp_scans = [0; 4];
+                    }
+                } else if brace_free {
+                    let rebuilt_filter = if let Some(filter) = &mut self.delim_filter {
+                        filter.false_positive_scans = filter.false_positive_scans.saturating_add(1);
+                        filter.false_positive_scans >= DELIM_INDEX_REBUILD_FP_SCANS
+                            && (total_active_tokens <= filter.build_total_tokens / 2
+                                || total_active_tokens
+                                    >= filter.build_total_tokens.saturating_mul(2))
+                    } else {
+                        false
+                    };
+                    if rebuilt_filter {
+                        self.delim_filter = Some(StackDelimFilter::build(
+                            &self.frames[reach..],
+                            collector_serial,
+                            self.at_letter,
+                        ));
+                        self.delim_miss_scans = 0;
+                        self.delim_block_fp_scans = [0; 4];
+                    } else if filter_applicable {
+                        if let Some(band) = next_block_band {
+                            let threshold = if fell_back_from_block {
+                                1
+                            } else {
+                                DELIM_BLOCK_BUILD_FP_SCANS
+                            };
+                            self.delim_block_fp_scans[band] =
+                                self.delim_block_fp_scans[band].saturating_add(1);
+                            if self.delim_block_fp_scans[band] >= threshold {
+                                self.delim_blocks[band] = StackBlockIndex::build(
+                                    &self.frames[reach..],
+                                    collector_serial,
+                                    self.at_letter,
+                                    band,
+                                );
+                                self.delim_block_fp_scans[band] = 0;
+                            }
+                        } else if fell_back_from_block {
+                            let need_rebuild = self.delim_blocks[0]
+                                .as_ref()
+                                .is_some_and(|b| total_active_tokens <= b.build_total_raw / 2);
+                            if need_rebuild {
+                                self.delim_blocks[0] = StackBlockIndex::build(
+                                    &self.frames[reach..],
+                                    collector_serial,
+                                    self.at_letter,
+                                    0,
+                                );
+                                self.delim_block_fp_scans[0] = 0;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1401,28 +2806,113 @@ impl InputStack {
     /// Whether the currently open `{ ... }` (`end_char == None`) or
     /// `[ ... ]` (`end_char == Some(c)`) starting at `depth` closes before EOF
     /// or a collecting frame boundary.
-    pub(crate) fn has_closing_delimiter(&self, end_char: Option<char>, depth: usize) -> bool {
+    pub(crate) fn has_closing_delimiter(&mut self, end_char: Option<char>, depth: usize) -> bool {
         self.has_closing_delimiter_after(0, end_char, depth)
     }
 
     /// Same as [`InputStack::has_closing_delimiter`], starting `skip` tokens
     /// ahead (used when checking complete trailing arguments before draining).
     pub(crate) fn has_closing_delimiter_after(
-        &self,
+        &mut self,
         skip: usize,
         end_char: Option<char>,
         mut depth: usize,
     ) -> bool {
         if let Some(c) = end_char {
             if skip == 0 && depth == 0 {
-                return self.find_delimited_match(&[TexToken::Char(c)]).is_some();
+                return self
+                    .find_delimited_match_compiled(&[TexToken::Char(c)], None)
+                    .is_some();
             }
             if depth > 0 && !self.has_closing_delimiter_after(skip, None, depth) {
                 return false;
             }
+            let target = TexToken::Char(c);
+            let key = DelimKey::Char(c);
+            let (reach, collector_serial) = self.active_reach();
+            let active_frames = &self.frames[reach..];
+            let total_max_serial = active_frames.last().map_or(0, |f| f.serial);
+            let (total_active_tokens, _) = frame_range_totals(active_frames);
+            if let Some(miss) = self.delim_eof_misses.get(&key).filter(|m| {
+                m.at_letter == self.at_letter
+                    && m.collector_serial == collector_serial
+                    && m.valid_for_rem_braces.is_none()
+            }) {
+                if active_frames
+                    .last()
+                    .is_none_or(|f| f.serial <= miss.max_serial)
+                {
+                    return false;
+                }
+            }
+            if skip == 0 {
+                if let Some(filter) = self.delim_filter.as_ref().filter(|f| {
+                    f.at_letter == self.at_letter && f.collector_serial == collector_serial
+                }) {
+                    let split = active_frames.partition_point(|f| f.serial <= filter.max_serial);
+                    let (rem_indexed_tokens, _) = frame_range_totals(&active_frames[..split]);
+                    let (fresh_tokens, _) = frame_range_totals(&active_frames[split..]);
+                    if fresh_tokens == 0
+                        && !filter.depth_zero_only
+                        && !filter.may_contain(
+                            std::slice::from_ref(&target),
+                            rem_indexed_tokens,
+                            true,
+                        )
+                    {
+                        return false;
+                    }
+                }
+            }
+            let mut seen_any = false;
             for token in self.upcoming_tokens().skip(skip) {
                 match token.as_ref() {
-                    TexToken::Char(ch) if *ch == c && depth == 0 => return true,
+                    TexToken::Char(ch) if *ch == c => {
+                        if depth == 0 {
+                            return true;
+                        }
+                        seen_any = true;
+                    }
+                    TexToken::BeginGroup => depth += 1,
+                    TexToken::EndGroup => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            if skip == 0 {
+                if !seen_any {
+                    self.record_delim_miss(
+                        key,
+                        DelimMiss {
+                            at_letter: self.at_letter,
+                            collector_serial,
+                            max_serial: total_max_serial,
+                            valid_for_rem_braces: None,
+                        },
+                    );
+                } else if total_active_tokens >= DELIM_INDEX_MIN_LEN
+                    && !self.delim_filter.as_ref().is_some_and(|f| {
+                        f.collector_serial == collector_serial && f.at_letter == self.at_letter
+                    })
+                {
+                    self.delim_miss_scans = self.delim_miss_scans.saturating_add(1);
+                    if self.delim_miss_scans >= DELIM_INDEX_BUILD_MISSES {
+                        self.delim_filter = Some(StackDelimFilter::build(
+                            &self.frames[reach..],
+                            collector_serial,
+                            self.at_letter,
+                        ));
+                        self.delim_miss_scans = 0;
+                        self.delim_block_fp_scans = [0; 4];
+                    }
+                }
+            }
+            return false;
+        }
+
+        if depth == 0 {
+            for token in self.upcoming_tokens().skip(skip) {
+                match token.as_ref() {
+                    TexToken::EndGroup if depth == 1 => return true,
                     TexToken::BeginGroup => depth += 1,
                     TexToken::EndGroup => depth = depth.saturating_sub(1),
                     _ => {}
@@ -1431,13 +2921,60 @@ impl InputStack {
             return false;
         }
 
-        for token in self.upcoming_tokens().skip(skip) {
-            match token.as_ref() {
-                TexToken::EndGroup if depth == 1 => return true,
-                TexToken::BeginGroup => depth += 1,
-                TexToken::EndGroup => depth = depth.saturating_sub(1),
-                _ => {}
+        let (reach, _) = self.active_reach();
+        let active = &self.frames[reach..];
+        let (total_tokens, _) = frame_range_totals(active);
+        if skip >= total_tokens {
+            return false;
+        }
+        let reach_base = active[0].cum_tokens_below;
+        let rem_target = total_tokens - skip;
+        let rel_idx = active
+            .partition_point(|f| (f.cum_tokens_below - reach_base) + f.tokens.len() < rem_target);
+        let start_idx = reach + rel_idx;
+        let first_rem_len = rem_target - (self.frames[start_idx].cum_tokens_below - reach_base);
+
+        let mut idx = start_idx;
+        loop {
+            let frame = &self.frames[idx];
+            let len = frame.tokens.len();
+            let rem_len = if idx == start_idx { first_rem_len } else { len };
+            let is_full = rem_len == len;
+            let next_idx = if is_full && !frame.started {
+                let base = frame.brace_run_base.max(reach);
+                let top_balance = frame.cum_braces_below + frame.net_braces;
+                let min_all = top_balance - frame.brace_run_peak;
+                if (depth as i64) + min_all <= 0 {
+                    return true;
+                }
+                let base_below = self.frames[base].cum_braces_below;
+                depth = (depth as i64 + (top_balance - base_below)) as usize;
+                base
+            } else if let Some(bi) = &frame.brace_index {
+                if bi.closes(rem_len, depth) {
+                    return true;
+                }
+                depth = (depth as i64 + bi.net_balance(rem_len)) as usize;
+                idx
+            } else {
+                for tok in frame.tokens[..rem_len].iter().rev() {
+                    match tok {
+                        TexToken::EndGroup if depth == 1 => return true,
+                        TexToken::BeginGroup => depth += 1,
+                        TexToken::EndGroup => depth = depth.saturating_sub(1),
+                        _ => {}
+                    }
+                }
+                if len >= BRACE_INDEX_MIN_LEN {
+                    self.frames[idx].brace_index =
+                        Some(BraceIndex::build(&self.frames[idx].tokens));
+                }
+                idx
+            };
+            if next_idx == reach {
+                break;
             }
+            idx = next_idx - 1;
         }
         false
     }
@@ -1510,6 +3047,14 @@ impl Iterator for InputStack {
         let index = self.frames.len() - 1;
         let frame = &mut self.frames[index];
         let token = frame.tokens.pop()?;
+        let split_at = !self.at_letter
+            && !frame.place.raw
+            && would_split_at_letter(&token, frame.tokens.last());
+        match &token {
+            TexToken::BeginGroup => frame.net_braces -= 1,
+            TexToken::EndGroup => frame.net_braces += 1,
+            _ => {}
+        }
         let mut place = frame.place.clone();
         place.sep = !std::mem::replace(&mut frame.started, true);
         let (owner, serial) = (frame.owner, frame.serial);
@@ -1554,6 +3099,9 @@ impl Iterator for InputStack {
             self.refused_remaining = self.refused_remaining.saturating_sub(1);
         }
         self.place = place;
+        if split_at {
+            self.retain_delim_caches(false);
+        }
         Some(token)
     }
 }

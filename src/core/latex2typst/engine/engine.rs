@@ -3,7 +3,9 @@
 //! This is the core expansion logic that processes a token stream,
 //! recognizes macro invocations, and expands them recursively.
 
-use super::input::{Checkpoint, Collect, Expansion, Frame, InputStack, Place, Run, Runs, BOUNDARY};
+use super::input::{
+    Checkpoint, Collect, CompiledDelim, Expansion, Frame, InputStack, Place, Run, Runs, BOUNDARY,
+};
 use super::primitives::{self, DefinitionError, DefinitionKind, MacroSignature, PatternPart};
 use super::token::{TexToken, TokenList};
 use super::utils::{self, TokenSource};
@@ -13,6 +15,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Errors that can occur during macro argument parsing
 #[derive(Debug, Clone)]
@@ -84,15 +87,41 @@ impl MacroDef {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct MacroEntry {
+    pub(crate) def: MacroDef,
+    pub(crate) delims: Vec<Option<Arc<CompiledDelim>>>,
+}
+
+impl MacroEntry {
+    fn new(def: MacroDef, next_delim_id: &mut u64) -> Self {
+        let delims = match &def.signature {
+            MacroSignature::Simple(_) => Vec::new(),
+            MacroSignature::Pattern(parts) => parts
+                .iter()
+                .map(|p| match p {
+                    PatternPart::Literal(lit) => {
+                        let id = *next_delim_id;
+                        *next_delim_id += 1;
+                        Some(Arc::new(CompiledDelim::new(id, lit)))
+                    }
+                    PatternPart::Argument(_) => None,
+                })
+                .collect(),
+        };
+        Self { def, delims }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum DbUndo {
     Set {
         scope: usize,
         name: String,
-        prev: Option<MacroDef>,
+        prev: Option<Arc<MacroEntry>>,
     },
     PopScope,
-    PushScope(HashMap<String, MacroDef>),
+    PushScope(HashMap<String, Arc<MacroEntry>>),
 }
 
 /// Database of macro definitions with scope support
@@ -100,9 +129,11 @@ enum DbUndo {
 pub struct MacroDb {
     // Stack of scopes. The last element is the current (innermost) scope.
     // The first element is the global scope.
-    scopes: Vec<HashMap<String, MacroDef>>,
+    scopes: Vec<HashMap<String, Arc<MacroEntry>>>,
     // Changes whenever a lookup may give a different result.
     generation: u64,
+    // Monotonic id assigned to compiled literal delimiters for O(1) miss caching.
+    next_delim_id: u64,
     // Undo log recorded between checkpoints during expansion.
     recording: bool,
     undo_log: Vec<DbUndo>,
@@ -120,6 +151,7 @@ impl MacroDb {
         MacroDb {
             scopes: vec![HashMap::new()],
             generation: 0,
+            next_delim_id: 1,
             recording: false,
             undo_log: Vec::new(),
         }
@@ -187,12 +219,17 @@ impl MacroDb {
 
     /// Define a macro in the current scope
     pub fn define(&mut self, name: String, def: MacroDef) {
+        let entry = Arc::new(MacroEntry::new(def, &mut self.next_delim_id));
+        self.define_entry(name, entry);
+    }
+
+    pub(crate) fn define_entry(&mut self, name: String, entry: Arc<MacroEntry>) {
         self.generation += 1;
         let scope_idx = self.scopes.len().saturating_sub(1);
         let Some(scope) = self.scopes.last_mut() else {
             return;
         };
-        let prev = scope.insert(name.clone(), def);
+        let prev = scope.insert(name.clone(), entry);
         if self.recording {
             self.undo_log.push(DbUndo::Set {
                 scope: scope_idx,
@@ -204,11 +241,16 @@ impl MacroDb {
 
     /// Define a global macro (at the bottom of the stack)
     pub fn define_global(&mut self, name: String, def: MacroDef) {
+        let entry = Arc::new(MacroEntry::new(def, &mut self.next_delim_id));
+        self.define_entry_global(name, entry);
+    }
+
+    pub(crate) fn define_entry_global(&mut self, name: String, entry: Arc<MacroEntry>) {
         self.generation += 1;
         let Some(global_scope) = self.scopes.first_mut() else {
             return;
         };
-        let prev = global_scope.insert(name.clone(), def);
+        let prev = global_scope.insert(name.clone(), entry);
         if self.recording {
             self.undo_log.push(DbUndo::Set {
                 scope: 0,
@@ -221,8 +263,17 @@ impl MacroDb {
     /// Look up a macro definition, searching from innermost to outermost scope
     pub fn get(&self, name: &str) -> Option<&MacroDef> {
         for scope in self.scopes.iter().rev() {
-            if let Some(def) = scope.get(name) {
-                return Some(def);
+            if let Some(entry) = scope.get(name) {
+                return Some(&entry.def);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn get_entry(&self, name: &str) -> Option<Arc<MacroEntry>> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(entry) = scope.get(name) {
+                return Some(Arc::clone(entry));
             }
         }
         None
@@ -289,7 +340,7 @@ enum RemainingSignature {
         braced_only: bool,
     },
     Pattern {
-        def: Box<MacroDef>,
+        entry: Arc<MacroEntry>,
         start_idx: usize,
     },
 }
@@ -530,8 +581,8 @@ impl Engine {
                     }
                 }
             }
-            RemainingSignature::Pattern { def, start_idx } => {
-                let MacroSignature::Pattern(all_parts) = &def.signature else {
+            RemainingSignature::Pattern { entry, start_idx } => {
+                let MacroSignature::Pattern(all_parts) = &entry.def.signature else {
                     return;
                 };
                 let parts = all_parts.get(start_idx..).unwrap_or(&[]);
@@ -572,7 +623,13 @@ impl Engine {
                         }
                         PatternPart::Argument(_) => {
                             if let Some(PatternPart::Literal(delimiter)) = parts.get(idx + 1) {
-                                let Some(arg_len) = input.find_delimited_match(delimiter) else {
+                                let compiled = entry
+                                    .delims
+                                    .get(start_idx + idx + 1)
+                                    .and_then(|d| d.as_deref());
+                                let Some(arg_len) =
+                                    input.find_delimited_match_compiled(delimiter, compiled)
+                                else {
                                     break;
                                 };
                                 input.drain_raw_tokens(arg_len + delimiter.len(), result);
@@ -921,7 +978,7 @@ impl Engine {
                 // Under \makeatletter the input stack has already glued `@`
                 // and the letters after it onto the name
                 TexToken::ControlSeq(name) => {
-                    if let Some(macro_def) = self.state.db.get(name).cloned() {
+                    if let Some(entry) = self.state.db.get_entry(name) {
                         if input.refusing {
                             let rem = input.take_refused_remaining();
                             if place.doc {
@@ -932,7 +989,7 @@ impl Engine {
                                 input.drain_raw_tokens(rem, &mut sink);
                             }
                         } else {
-                            match self.read_use(input, &macro_def, &place, name) {
+                            match self.read_use(input, &entry, &place, name) {
                                 // A refused use is dropped and its arguments stay
                                 // in the input; document text stays as it is
                                 None => {
@@ -944,7 +1001,7 @@ impl Engine {
                                 // and continue processing. This is crucial for macros that expand
                                 // to special commands like \iftrue, \iffalse, etc.
                                 Some((Ok(args), _)) => {
-                                    self.push_replacement(name, &macro_def, args, &place, input)
+                                    self.push_replacement(name, &entry.def, args, &place, input)
                                 }
                                 // Push warning and rollback: output macro name and consumed tokens as raw text
                                 Some((Err(args_err), _)) => {
@@ -1144,7 +1201,7 @@ impl Engine {
     fn read_use(
         &mut self,
         input: &mut InputStack,
-        macro_def: &MacroDef,
+        entry: &Arc<MacroEntry>,
         place: &Place,
         name: &str,
     ) -> Option<(Result<Args, ArgsError>, Vec<Place>)> {
@@ -1152,10 +1209,10 @@ impl Engine {
             return None;
         }
         if place.level < self.config.max_depth {
-            return Some(self.read_arguments(input, macro_def, place));
+            return Some(self.read_arguments(input, entry, place));
         }
         input.keep_tokens();
-        let (parsed, places) = self.read_arguments(input, macro_def, place);
+        let (parsed, places) = self.read_arguments(input, entry, place);
         let tokens = input.take_kept_tokens();
         match &parsed {
             Ok(args) if args.level <= self.config.max_depth => {
@@ -1348,12 +1405,12 @@ impl Engine {
             input.open_name(place.clone(), std::mem::take(set_aside));
             return true;
         }
-        if let Some(macro_def) = self.state.db.get(name).cloned() {
-            let Some((parsed, places)) = self.read_use(input, &macro_def, place, name) else {
+        if let Some(entry) = self.state.db.get_entry(name) {
+            let Some((parsed, places)) = self.read_use(input, &entry, place, name) else {
                 return !place.doc;
             };
             match parsed {
-                Ok(args) => self.push_replacement(name, &macro_def, args, place, input),
+                Ok(args) => self.push_replacement(name, &entry.def, args, place, input),
                 Err(args_err) => {
                     self.handle_expandafter_arg_error(name, token, args_err, places, place, input)
                 }
@@ -1545,11 +1602,11 @@ impl Engine {
                         }
                     }
                     DefinitionKind::Let { name, target } => {
-                        if let Some(target_def) = self.state.db.get(&target).cloned() {
+                        if let Some(entry) = self.state.db.get_entry(&target) {
                             if is_global {
-                                self.state.db.define_global(name.clone(), target_def);
+                                self.state.db.define_entry_global(name.clone(), entry);
                             } else {
-                                self.state.db.define(name.clone(), target_def);
+                                self.state.db.define_entry(name.clone(), entry);
                             }
                         } else {
                             // Target not found - warn user that \let to built-in commands doesn't work
@@ -1772,7 +1829,7 @@ impl Engine {
         place: &Place,
         result: &mut Vec<TexToken>,
     ) {
-        let Some(macro_def) = self.state.db.get(env_name).cloned() else {
+        let Some(entry) = self.state.db.get_entry(env_name) else {
             result.extend(self.emit_begin_env_tokens(env_name));
             return;
         };
@@ -1789,7 +1846,7 @@ impl Engine {
             iter.open_raw_env(env_name);
             return;
         }
-        let Some((parsed, _)) = self.read_use(iter, &macro_def, place, env_name) else {
+        let Some((parsed, _)) = self.read_use(iter, &entry, place, env_name) else {
             self.state.db.push_scope();
             result.push(TexToken::BeginGroup);
             iter.open_env(env_name);
@@ -1797,9 +1854,9 @@ impl Engine {
         };
         match parsed {
             Ok(args) => {
-                let cost = Self::expansion_cost(&macro_def.body, &args.list, args.default_used);
+                let cost = Self::expansion_cost(&entry.def.body, &args.list, args.default_used);
                 if self.charge(cost, env_name, place, iter) {
-                    let body = self.substitute_args(&macro_def.body, &args);
+                    let body = self.substitute_args(&entry.def.body, &args);
                     let expansion = iter.new_expansion(Some(env_name), place.level, args.parent);
                     iter.push_expansion(body, args.level, expansion, Some(Collect::BeginEnv));
                     iter.open_env(env_name);
@@ -1842,7 +1899,7 @@ impl Engine {
             return;
         }
         let end_macro_name = format!("end{}", env_name);
-        let Some(end_def) = self.state.db.get(&end_macro_name).cloned() else {
+        let Some(entry) = self.state.db.get_entry(&end_macro_name) else {
             result.extend(self.emit_end_env_tokens(env_name));
             return;
         };
@@ -1850,14 +1907,15 @@ impl Engine {
             self.close_env(env_name, iter, result);
             return;
         }
-        let cost = end_def
+        let cost = entry
+            .def
             .body
             .as_slice()
             .iter()
             .filter(|t| **t != BOUNDARY)
             .count();
         if self.charge(cost, &end_macro_name, place, iter) {
-            let body = Runs::of(end_def.body.as_slice().to_vec(), false).finish();
+            let body = Runs::of(entry.def.body.as_slice().to_vec(), false).finish();
             let expansion =
                 iter.new_expansion(Some(&end_macro_name), place.level, place.src.clone());
             let collect = Collect::EndEnv {
@@ -2195,8 +2253,9 @@ impl Engine {
     fn parse_arguments(
         &self,
         iter: &mut InputStack,
-        macro_def: &MacroDef,
+        entry: &Arc<MacroEntry>,
     ) -> Result<(Vec<TokenList>, bool, Vec<Span>), ArgsError> {
+        let macro_def = &entry.def;
         match &macro_def.signature {
             MacroSignature::Simple(num_args) => {
                 let mut args = Vec::new();
@@ -2282,7 +2341,7 @@ impl Engine {
                 Ok((args, default_used, spans))
             }
             MacroSignature::Pattern(_) => self
-                .parse_arguments_pattern(iter, macro_def)
+                .parse_arguments_pattern(iter, entry)
                 .map(|(args, spans)| (args, false, spans)),
         }
     }
@@ -2291,9 +2350,9 @@ impl Engine {
     fn parse_arguments_pattern(
         &self,
         iter: &mut InputStack,
-        macro_def: &MacroDef,
+        entry: &Arc<MacroEntry>,
     ) -> Result<(Vec<TokenList>, Vec<Span>), ArgsError> {
-        let MacroSignature::Pattern(parts) = &macro_def.signature else {
+        let MacroSignature::Pattern(parts) = &entry.def.signature else {
             return Ok((vec![TokenList::new(); 9], vec![None; 9]));
         };
         // Pre-allocate args (max 9 arguments in TeX)
@@ -2357,7 +2416,13 @@ impl Engine {
                             // Delimited argument - read until delimiter
                             // The delimiter is consumed by read_delimited_argument
                             let start = iter.recorded_len();
-                            match self.read_delimited_argument(iter, delimiter, &mut consumed) {
+                            let compiled = entry.delims.get(idx + 1).and_then(|d| d.as_deref());
+                            match self.read_delimited_argument(
+                                iter,
+                                delimiter,
+                                compiled,
+                                &mut consumed,
+                            ) {
                                 Ok(arg_tokens) => {
                                     if *arg_idx > 0 && (*arg_idx as usize) <= 9 {
                                         let span = start..start + arg_tokens.len();
@@ -2375,7 +2440,7 @@ impl Engine {
                                         tail: tail_tokens.map(|count| RunawayTail {
                                             finish: RunawayFinish::ExactTokens(count),
                                             remaining: RemainingSignature::Pattern {
-                                                def: Box::new(macro_def.clone()),
+                                                entry: Arc::clone(entry),
                                                 start_idx: idx + 2,
                                             },
                                         }),
@@ -2398,7 +2463,7 @@ impl Engine {
                                                     depth,
                                                 },
                                                 remaining: RemainingSignature::Pattern {
-                                                    def: Box::new(macro_def.clone()),
+                                                    entry: Arc::clone(entry),
                                                     start_idx: idx + 1,
                                                 },
                                             }),
@@ -2521,9 +2586,10 @@ impl Engine {
         &self,
         iter: &mut InputStack,
         delimiter: &[TexToken],
+        compiled: Option<&CompiledDelim>,
         consumed: &mut Vec<TexToken>,
     ) -> Result<Vec<TexToken>, (MacroError, Option<usize>)> {
-        match iter.find_delimited_match(delimiter) {
+        match iter.find_delimited_match_compiled(delimiter, compiled) {
             Some(arg_len) if arg_len <= utils::MAX_ARG_TOKENS => {
                 let mut arg_content = Vec::with_capacity(arg_len);
                 for _ in 0..arg_len {
@@ -2601,11 +2667,11 @@ impl Engine {
     fn read_arguments(
         &mut self,
         input: &mut InputStack,
-        macro_def: &MacroDef,
+        entry: &Arc<MacroEntry>,
         place: &Place,
     ) -> (Result<Args, ArgsError>, Vec<Place>) {
         input.start_recording();
-        let parsed = self.parse_arguments(input, macro_def);
+        let parsed = self.parse_arguments(input, entry);
         let mut places = input.take_recorded();
         let (call_level, parent, lower) = self.call_level(input, place, &places);
         if lower.is_some() && parsed.is_ok() {
