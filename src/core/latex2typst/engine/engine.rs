@@ -3,12 +3,13 @@
 //! This is the core expansion logic that processes a token stream,
 //! recognizes macro invocations, and expands them recursively.
 
-use super::input::{Checkpoint, Collect, Expansion, Frame, InputStack, Place, Runs, BOUNDARY};
-use super::primitives::{self, DefinitionKind, MacroSignature, PatternPart};
+use super::input::{Checkpoint, Collect, Expansion, Frame, InputStack, Place, Run, Runs, BOUNDARY};
+use super::primitives::{self, DefinitionError, DefinitionKind, MacroSignature, PatternPart};
 use super::token::{TexToken, TokenList};
 use super::utils::{self, TokenSource};
 use super::ArgumentErrorType;
 use super::EngineWarning;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -83,6 +84,17 @@ impl MacroDef {
     }
 }
 
+#[derive(Debug, Clone)]
+enum DbUndo {
+    Set {
+        scope: usize,
+        name: String,
+        prev: Option<MacroDef>,
+    },
+    PopScope,
+    PushScope(HashMap<String, MacroDef>),
+}
+
 /// Database of macro definitions with scope support
 #[derive(Debug, Clone)]
 pub struct MacroDb {
@@ -91,6 +103,9 @@ pub struct MacroDb {
     scopes: Vec<HashMap<String, MacroDef>>,
     // Changes whenever a lookup may give a different result.
     generation: u64,
+    // Undo log recorded between checkpoints during expansion.
+    recording: bool,
+    undo_log: Vec<DbUndo>,
 }
 
 impl Default for MacroDb {
@@ -105,34 +120,101 @@ impl MacroDb {
         MacroDb {
             scopes: vec![HashMap::new()],
             generation: 0,
+            recording: false,
+            undo_log: Vec::new(),
         }
+    }
+
+    pub(crate) fn commit_checkpoint(&mut self) {
+        self.undo_log.clear();
+        self.recording = true;
+    }
+
+    pub(crate) fn finish_checkpoint(&mut self) {
+        self.undo_log.clear();
+        self.recording = false;
+    }
+
+    pub(crate) fn rollback_checkpoint(&mut self, generation: u64) {
+        while let Some(entry) = self.undo_log.pop() {
+            match entry {
+                DbUndo::Set { scope, name, prev } => {
+                    if let Some(map) = self.scopes.get_mut(scope) {
+                        match prev {
+                            Some(def) => {
+                                map.insert(name, def);
+                            }
+                            None => {
+                                map.remove(&name);
+                            }
+                        }
+                    }
+                }
+                DbUndo::PopScope => {
+                    self.scopes.pop();
+                }
+                DbUndo::PushScope(scope) => {
+                    self.scopes.push(scope);
+                }
+            }
+        }
+        self.generation = generation;
     }
 
     /// Push a new local scope
     pub fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
+        if self.recording {
+            self.undo_log.push(DbUndo::PopScope);
+        }
     }
 
     /// Pop the current local scope
     pub fn pop_scope(&mut self) {
-        if self.scopes.len() > 1 && self.scopes.pop().is_some_and(|scope| !scope.is_empty()) {
+        if self.scopes.len() <= 1 {
+            return;
+        }
+        let Some(scope) = self.scopes.pop() else {
+            return;
+        };
+        if !scope.is_empty() {
             self.generation += 1;
+        }
+        if self.recording {
+            self.undo_log.push(DbUndo::PushScope(scope));
         }
     }
 
     /// Define a macro in the current scope
     pub fn define(&mut self, name: String, def: MacroDef) {
         self.generation += 1;
-        if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name, def);
+        let scope_idx = self.scopes.len().saturating_sub(1);
+        let Some(scope) = self.scopes.last_mut() else {
+            return;
+        };
+        let prev = scope.insert(name.clone(), def);
+        if self.recording {
+            self.undo_log.push(DbUndo::Set {
+                scope: scope_idx,
+                name,
+                prev,
+            });
         }
     }
 
     /// Define a global macro (at the bottom of the stack)
     pub fn define_global(&mut self, name: String, def: MacroDef) {
         self.generation += 1;
-        if let Some(global_scope) = self.scopes.first_mut() {
-            global_scope.insert(name, def);
+        let Some(global_scope) = self.scopes.first_mut() else {
+            return;
+        };
+        let prev = global_scope.insert(name.clone(), def);
+        if self.recording {
+            self.undo_log.push(DbUndo::Set {
+                scope: 0,
+                name,
+                prev,
+            });
         }
     }
 
@@ -154,8 +236,17 @@ impl MacroDb {
     /// Remove a macro definition
     pub fn undefine(&mut self, name: &str) {
         self.generation += 1;
-        if let Some(scope) = self.scopes.last_mut() {
-            scope.remove(name);
+        let scope_idx = self.scopes.len().saturating_sub(1);
+        let Some(scope) = self.scopes.last_mut() else {
+            return;
+        };
+        let prev = scope.remove(name);
+        if self.recording && prev.is_some() {
+            self.undo_log.push(DbUndo::Set {
+                scope: scope_idx,
+                name: name.to_string(),
+                prev,
+            });
         }
     }
 }
@@ -178,23 +269,57 @@ struct Args {
     parent: Option<Rc<Expansion>>,
 }
 
-/// Why arguments could not be read, and the tokens read for them.
-type ArgsError = (MacroError, Vec<TexToken>);
+/// How the failing argument ended so its unread closing portion can be drained.
+#[derive(Debug, Clone)]
+enum RunawayFinish {
+    Group {
+        end_char: Option<char>,
+        depth: usize,
+    },
+    ExactTokens(usize),
+}
+
+/// Remaining parameter signature after a runaway argument so trailing closed
+/// arguments of the same invocation are isolated verbatim instead of running.
+#[derive(Debug, Clone)]
+enum RemainingSignature {
+    Undelimited {
+        optional: usize,
+        count: usize,
+        braced_only: bool,
+    },
+    Pattern {
+        def: Box<MacroDef>,
+        start_idx: usize,
+    },
+}
+
+/// Where an over-limit argument ended so any remaining tokens up to its closing
+/// delimiter (plus trailing arguments of the same call) can be isolated verbatim
+/// without executing them.
+#[derive(Debug, Clone)]
+struct RunawayTail {
+    finish: RunawayFinish,
+    remaining: RemainingSignature,
+}
+
+/// Why arguments could not be read, the tokens already read for them, and any
+/// remaining closed tail that must be drained into raw output on rollback.
+struct ArgsError {
+    error: MacroError,
+    consumed: Vec<TexToken>,
+    tail: Option<RunawayTail>,
+}
+
+/// Placed tokens emitted by a special macro, or the failure payload needed
+/// to roll them back with per-token places.
+type PlacedTokens = Vec<(TexToken, Place)>;
+type PlacedArgsError = (ArgsError, Vec<Place>);
+type SpecialMacroResult = Option<Result<PlacedTokens, PlacedArgsError>>;
 
 /// Where the tokens of an argument are among the places recorded while
 /// reading the arguments (`None` for a default argument).
 type Span = Option<Range<usize>>;
-
-/// Read an argument (see [`utils::read_argument_in`]); also returns where
-/// its tokens are among the places recorded.
-fn read_recorded_argument(input: &mut InputStack) -> (TokenList, Range<usize>) {
-    utils::skip_spaces_in(input);
-    let braced = input.peek_token() == Some(&TexToken::BeginGroup);
-    let start = input.recorded_len() + usize::from(braced);
-    let arg = utils::read_argument_in(input);
-    let span = start..start + arg.len();
-    (arg, span)
-}
 
 /// Default maximum expansion depth (prevents stack overflow on recursive macros).
 const DEFAULT_MAX_DEPTH: usize = 200;
@@ -375,22 +500,163 @@ impl Engine {
         }
     }
 
+    /// Drain the unread closed tail of an over-limit argument (and any complete
+    /// trailing arguments belonging to the same invocation) directly into
+    /// `result` so their side effects never run after rollback.
+    fn isolate_runaway_tail(input: &mut InputStack, tail: RunawayTail, result: &mut Vec<TexToken>) {
+        match tail.finish {
+            RunawayFinish::ExactTokens(count) => input.drain_raw_tokens(count, result),
+            RunawayFinish::Group { end_char, depth } => {
+                if !input.has_closing_delimiter(end_char, depth) {
+                    return;
+                }
+                input.drain_to_closer(end_char, depth, result);
+            }
+        }
+        match tail.remaining {
+            RemainingSignature::Undelimited {
+                optional,
+                count,
+                braced_only,
+            } => {
+                for _ in 0..optional {
+                    if !Self::isolate_optional_argument(input, result) {
+                        break;
+                    }
+                }
+                for _ in 0..count {
+                    if !Self::isolate_next_argument(input, braced_only, result) {
+                        break;
+                    }
+                }
+            }
+            RemainingSignature::Pattern { def, start_idx } => {
+                let MacroSignature::Pattern(all_parts) = &def.signature else {
+                    return;
+                };
+                let parts = all_parts.get(start_idx..).unwrap_or(&[]);
+                let mut skip_next = false;
+                for (idx, part) in parts.iter().enumerate() {
+                    if skip_next {
+                        skip_next = false;
+                        continue;
+                    }
+                    match part {
+                        PatternPart::Literal(expected) => {
+                            let skip_ws = !expected
+                                .first()
+                                .is_some_and(|t| matches!(t, TexToken::Space));
+                            let mut probe = input.upcoming_tokens();
+                            let mut ws = 0usize;
+                            if skip_ws {
+                                while let Some(tok) = probe.clone().next() {
+                                    if matches!(
+                                        tok.as_ref(),
+                                        TexToken::Space | TexToken::Comment(_)
+                                    ) {
+                                        probe.next();
+                                        ws += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                            if probe
+                                .take(expected.len())
+                                .eq(expected.iter().map(Cow::Borrowed))
+                            {
+                                input.drain_raw_tokens(ws + expected.len(), result);
+                            } else {
+                                break;
+                            }
+                        }
+                        PatternPart::Argument(_) => {
+                            if let Some(PatternPart::Literal(delimiter)) = parts.get(idx + 1) {
+                                let Some(arg_len) = input.find_delimited_match(delimiter) else {
+                                    break;
+                                };
+                                input.drain_raw_tokens(arg_len + delimiter.len(), result);
+                                skip_next = true;
+                            } else if !Self::isolate_next_argument(input, false, result) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn isolate_optional_argument(input: &mut InputStack, result: &mut Vec<TexToken>) -> bool {
+        let mut ws = 0usize;
+        let mut matched = false;
+        for tok in input.upcoming_tokens() {
+            if matches!(tok.as_ref(), TexToken::Space | TexToken::Comment(_)) {
+                ws += 1;
+            } else {
+                matched = *tok.as_ref() == TexToken::Char('[');
+                break;
+            }
+        }
+        if !matched || !input.has_closing_delimiter_after(ws + 1, Some(']'), 0) {
+            return false;
+        }
+        input.drain_raw_tokens(ws + 1, result);
+        input.drain_to_closer(Some(']'), 0, result);
+        true
+    }
+
+    fn isolate_next_argument(
+        input: &mut InputStack,
+        braced_only: bool,
+        result: &mut Vec<TexToken>,
+    ) -> bool {
+        let mut ws = 0usize;
+        let mut kind: Option<bool> = None;
+        for tok in input.upcoming_tokens() {
+            if matches!(tok.as_ref(), TexToken::Space | TexToken::Comment(_)) {
+                ws += 1;
+            } else {
+                kind = Some(*tok.as_ref() == TexToken::BeginGroup);
+                break;
+            }
+        }
+        match kind {
+            Some(true) => {
+                if !input.has_closing_delimiter_after(ws + 1, None, 1) {
+                    return false;
+                }
+                input.drain_raw_tokens(ws + 1, result);
+                input.drain_to_closer(None, 1, result);
+                true
+            }
+            Some(false) if !braced_only => {
+                input.drain_raw_tokens(ws + 1, result);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Handle macro argument parsing failure with graceful rollback.
     fn handle_macro_error(
         &mut self,
         macro_name: &str,
-        error: &MacroError,
-        consumed: Vec<TexToken>,
+        args_err: ArgsError,
+        input: &mut InputStack,
         result: &mut Vec<TexToken>,
     ) {
-        let error_kind = Self::convert_macro_error(error);
+        let error_kind = Self::convert_macro_error(&args_err.error);
 
         self.push_warning(EngineWarning::ArgumentParsingFailed {
             macro_name: macro_name.to_string(),
             error_kind,
         });
         result.push(TexToken::ControlSeq(macro_name.to_string()));
-        result.extend(consumed);
+        result.extend(args_err.consumed);
+        if let Some(tail) = args_err.tail {
+            Self::isolate_runaway_tail(input, tail, result);
+        }
     }
 
     /// Process tokens: expand macros
@@ -455,11 +721,14 @@ impl Engine {
                 self.undo(input, &mut result, &mut saved);
             } else {
                 input.refusing = false;
+                input.refused_remaining = 0;
+                input.refused_eat_all = false;
             }
             // Nothing to undo before this point
             let fresh = !input.pending();
             if fresh {
                 input.commit(self.checkpoint(&result, &saved), None);
+                self.state.db.commit_checkpoint();
             }
             // `@` is read as a letter only while \makeatletter is in effect
             input.set_at_letter(self.state.at_is_letter);
@@ -485,6 +754,10 @@ impl Engine {
                 continue;
             };
             let place = input.place();
+            if place.raw {
+                result.push(token);
+                continue;
+            }
             if place.doc {
                 // A new top-level expansion (undone as a whole with the
                 // `\csname` whose name it is in, if any)
@@ -495,12 +768,14 @@ impl Engine {
                     input.checkpoint.refused = 0;
                 } else if !input.reading_name() {
                     input.commit(self.checkpoint(&result, &saved), Some(&token));
+                    self.state.db.commit_checkpoint();
                 }
             }
             if let TexToken::ControlSeq(name) = &token {
                 let generation = self.state.db.generation;
                 if !input.refusing {
-                    if let Some(runaway) = input.was_undone(name, generation, self.config.math_mode)
+                    if let Some((runaway, tail_len, eat_all)) =
+                        input.was_undone(name, generation, self.config.math_mode)
                     {
                         // The same expansion exceeded the token limit before
                         self.warn_token_limit(input);
@@ -508,6 +783,8 @@ impl Engine {
                             self.warn_depth(input);
                         }
                         input.refusing = true;
+                        input.refused_remaining = tail_len;
+                        input.refused_eat_all = eat_all;
                     }
                 }
             }
@@ -562,13 +839,13 @@ impl Engine {
                     };
                     if let Some(cmd_name) = definition {
                         input.next();
-                        self.handle_definition(&cmd_name, input, true, &place);
+                        self.handle_definition(&cmd_name, input, true, &place, &mut result);
                     } else {
                         result.push(token.clone());
                     }
                 }
                 TexToken::ControlSeq(name) if primitives::is_definition_command(name) => {
-                    self.handle_definition(name, input, false, &place);
+                    self.handle_definition(name, input, false, &place, &mut result);
                 }
                 TexToken::ControlSeq(name) if name == "begin" => {
                     if let Some(env_name) = self.read_env_name(input) {
@@ -585,7 +862,20 @@ impl Engine {
                     }
                 }
                 TexToken::ControlSeq(name) if name == "expandafter" => {
-                    if !self.expand_after(input) {
+                    if input.refusing {
+                        if place.doc {
+                            result.push(token.clone());
+                        }
+                        if input.refused_eat_all {
+                            let rem = input.take_refused_remaining();
+                            if place.doc {
+                                input.drain_raw_tokens(rem, &mut result);
+                            } else {
+                                let mut sink = Vec::new();
+                                input.drain_raw_tokens(rem, &mut sink);
+                            }
+                        }
+                    } else if !self.expand_after(input) {
                         // Only one token follows: nothing to expand
                         result.extend(input.next());
                     }
@@ -632,32 +922,47 @@ impl Engine {
                 // and the letters after it onto the name
                 TexToken::ControlSeq(name) => {
                     if let Some(macro_def) = self.state.db.get(name).cloned() {
-                        match self.read_use(input, &macro_def, &place, name) {
-                            // A refused use is dropped and its arguments stay
-                            // in the input; document text stays as it is
-                            None => {
-                                if place.doc {
-                                    result.push(token.clone());
+                        if input.refusing {
+                            let rem = input.take_refused_remaining();
+                            if place.doc {
+                                result.push(token.clone());
+                                input.drain_raw_tokens(rem, &mut result);
+                            } else {
+                                let mut sink = Vec::new();
+                                input.drain_raw_tokens(rem, &mut sink);
+                            }
+                        } else {
+                            match self.read_use(input, &macro_def, &place, name) {
+                                // A refused use is dropped and its arguments stay
+                                // in the input; document text stays as it is
+                                None => {
+                                    if place.doc {
+                                        result.push(token.clone());
+                                    }
+                                }
+                                // TeX semantics: insert expanded tokens at front of input stream
+                                // and continue processing. This is crucial for macros that expand
+                                // to special commands like \iftrue, \iffalse, etc.
+                                Some((Ok(args), _)) => {
+                                    self.push_replacement(name, &macro_def, args, &place, input)
+                                }
+                                // Push warning and rollback: output macro name and consumed tokens as raw text
+                                Some((Err(args_err), _)) => {
+                                    self.handle_macro_error(name, args_err, input, &mut result)
                                 }
                             }
-                            // TeX semantics: insert expanded tokens at front of input stream
-                            // and continue processing. This is crucial for macros that expand
-                            // to special commands like \iftrue, \iffalse, etc.
-                            Some((Ok(args), _)) => {
-                                self.push_replacement(name, &macro_def, args, &place, input)
-                            }
-                            // Push warning and rollback: output macro name and consumed tokens as raw text
-                            Some((Err((err, consumed)), _)) => {
-                                self.handle_macro_error(name, &err, consumed, &mut result)
-                            }
                         }
-                    } else if let Some(special_result) =
-                        self.handle_special_macro(name, input, &place)
-                    {
-                        // TeX semantics: the selected tokens are read next
-                        input.push_leveled(special_result);
                     } else {
-                        result.push(token.clone());
+                        match self.handle_special_macro(name, input, &place) {
+                            Some(Ok(special_result)) => {
+                                // TeX semantics: the selected tokens are read next
+                                input.push_leveled(special_result);
+                            }
+                            Some(Err((args_err, _))) => {
+                                self.handle_macro_error(name, args_err, input, &mut result);
+                            }
+                            None => result.push(token.clone()),
+                        }
                     }
                 }
                 _ => {
@@ -666,6 +971,7 @@ impl Engine {
             }
         }
 
+        self.state.db.finish_checkpoint();
         TokenList::from_vec(result)
     }
 
@@ -724,13 +1030,13 @@ impl Engine {
 
     /// Undo the expansion that exceeded the token limit (see
     /// [`Engine::charge`]) back to the last checkpoint, which was taken
-    /// before it started: what it wrote and pushed is dropped, the scopes it
-    /// opened are closed, the math mode, `@` setting and token count it
+    /// before it started: what it wrote and pushed is dropped, macro
+    /// definitions (local and global) and scopes opened or closed since the
+    /// checkpoint are restored, the math mode, `@` setting and token count it
     /// changed are reset, and the tokens it read from the input are put back
-    /// (see [`InputStack::undo`]). Its first token is then read again with
-    /// every expansion refused (see [`Engine::may_expand`]): a use of a
-    /// macro written in the document stays as it is, and its arguments and
-    /// the text after it are expanded. Definitions it made stay.
+    /// (see [`InputStack::undo`]). On replay of that undone invocation, a
+    /// document-level macro or environment invocation is emitted verbatim with
+    /// the arguments it consumed rather than executing discarded arguments.
     fn undo(
         &mut self,
         input: &mut InputStack,
@@ -745,12 +1051,8 @@ impl Engine {
                 .unwrap_or_default();
         }
         result.truncate(checkpoint.out_len);
-        while self.state.db.scopes.len() > checkpoint.scopes.max(1) {
-            self.state.db.pop_scope();
-        }
-        while self.state.db.scopes.len() < checkpoint.scopes {
-            self.state.db.push_scope();
-        }
+        self.state.db.rollback_checkpoint(checkpoint.generation);
+        debug_assert_eq!(self.state.db.scopes.len(), checkpoint.scopes.max(1));
         self.config.math_mode = checkpoint.math_mode;
         self.state.at_is_letter = checkpoint.at_letter;
         self.context.current_token_count = checkpoint.count;
@@ -855,8 +1157,14 @@ impl Engine {
         input.keep_tokens();
         let (parsed, places) = self.read_arguments(input, macro_def, place);
         let tokens = input.take_kept_tokens();
-        if matches!(&parsed, Ok(args) if args.level <= self.config.max_depth) {
-            return Some((parsed, places));
+        match &parsed {
+            Ok(args) if args.level <= self.config.max_depth => {
+                return Some((parsed, places));
+            }
+            Err(_) if self.call_level(input, place, &places).0 <= self.config.max_depth => {
+                return Some((parsed, places));
+            }
+            _ => {}
         }
         self.refuse_too_deep(name, place, input);
         place.note_refused();
@@ -946,6 +1254,28 @@ impl Engine {
             .sum()
     }
 
+    fn is_expandable_token(&self, token: &TexToken) -> bool {
+        match token {
+            TexToken::ControlSeq(name) => {
+                name == "expandafter"
+                    || name == "csname"
+                    || self.state.db.get(name).is_some()
+                    || matches!(
+                        name.as_str(),
+                        "xspace"
+                            | "iftrue"
+                            | "iffalse"
+                            | "ifmmode"
+                            | "ifx"
+                            | "ifstrequal"
+                            | "else"
+                            | "fi"
+                    )
+            }
+            _ => false,
+        }
+    }
+
     /// `\expandafter`: read the next two tokens, expand the second one once
     /// and put the first back in front of the result. Returns `false`, with
     /// the token put back, if only one token follows.
@@ -964,6 +1294,14 @@ impl Engine {
             let place = input.place();
             place.hold();
             set_aside.push((t1, place));
+            match input.peek_token() {
+                None => break set_aside.len() > 1,
+                Some(t2) if !self.is_expandable_token(t2) => break true,
+                Some(_) => {}
+            }
+            if input.top_is_raw() {
+                break true;
+            }
             let Some(t2) = input.next() else {
                 break set_aside.len() > 1;
             };
@@ -971,8 +1309,12 @@ impl Engine {
             if matches!(&t2, TexToken::ControlSeq(name) if name == "expandafter") {
                 continue;
             }
+            let clock_before = input.clock();
             if !self.expand_once(&t2, &place, input, &mut set_aside) {
                 input.push(vec![t2], place);
+            }
+            if input.exceeded && input.clock() > clock_before {
+                input.refused_eat_all = true;
             }
             break true;
         };
@@ -1012,31 +1354,61 @@ impl Engine {
             };
             match parsed {
                 Ok(args) => self.push_replacement(name, &macro_def, args, place, input),
-                Err((err, consumed)) => {
-                    // Push warning and put original token + consumed back
-                    // unexpanded, each token at the place it was read at
-                    self.push_warning(EngineWarning::ArgumentParsingFailed {
-                        macro_name: name.clone(),
-                        error_kind: ArgumentErrorType::Other(format!("{:?} (in expandafter)", err)),
-                    });
-                    let places = places.into_iter().chain(std::iter::repeat(place.clone()));
-                    let consumed = consumed.into_iter().zip(places);
-                    input.push_leveled(
-                        std::iter::once((token.clone(), place.clone()))
-                            .chain(consumed)
-                            .collect(),
-                    );
+                Err(args_err) => {
+                    self.handle_expandafter_arg_error(name, token, args_err, places, place, input)
                 }
             }
             return true;
         }
         match self.handle_special_macro(name, input, place) {
-            Some(tokens) => {
+            Some(Ok(tokens)) => {
                 input.push_leveled(tokens);
+                true
+            }
+            Some(Err((args_err, places))) => {
+                self.handle_expandafter_arg_error(name, token, args_err, places, place, input);
                 true
             }
             None => false,
         }
+    }
+
+    fn handle_expandafter_arg_error(
+        &mut self,
+        name: &str,
+        token: &TexToken,
+        args_err: ArgsError,
+        places: Vec<Place>,
+        place: &Place,
+        input: &mut InputStack,
+    ) {
+        let error_kind = match &args_err.error {
+            MacroError::RunawayArgument => ArgumentErrorType::RunawayArgument,
+            other => ArgumentErrorType::Other(format!("{:?} (in expandafter)", other)),
+        };
+        self.push_warning(EngineWarning::ArgumentParsingFailed {
+            macro_name: name.to_string(),
+            error_kind,
+        });
+        if matches!(args_err.error, MacroError::RunawayArgument) {
+            let mut isolated = Vec::with_capacity(1 + args_err.consumed.len());
+            isolated.push(token.clone());
+            isolated.extend(args_err.consumed);
+            if let Some(tail) = args_err.tail {
+                Self::isolate_runaway_tail(input, tail, &mut isolated);
+            }
+            input.push_raw(isolated, place.level);
+            return;
+        }
+        // Push warning and put original token + consumed back unexpanded, each
+        // token at the place it was read at.
+        let places = places.into_iter().chain(std::iter::repeat(place.clone()));
+        let consumed = args_err.consumed.into_iter().zip(places);
+        input.push_leveled(
+            std::iter::once((token.clone(), place.clone()))
+                .chain(consumed)
+                .collect(),
+        );
     }
 
     /// End the `\csname` name being read, whose expansion is `content`: the
@@ -1069,8 +1441,11 @@ impl Engine {
 
     /// Close the group of environment `name` (see [`InputStack::close_env`]).
     fn close_env(&mut self, name: &str, input: &mut InputStack, result: &mut Vec<TexToken>) {
-        for _ in 0..input.close_env(name) {
+        let closed = input.close_env(name);
+        for _ in 0..closed.expanded {
             result.push(TexToken::EndGroup);
+        }
+        for _ in 0..closed.total {
             self.state.db.pop_scope();
         }
     }
@@ -1083,20 +1458,19 @@ impl Engine {
     /// (see [`TokenSource::boundary`]).
     fn handle_definition(
         &mut self,
-        name: &str,
+        cmd_name: &str,
         input: &mut InputStack,
         is_global: bool,
         place: &Place,
+        result: &mut Vec<TexToken>,
     ) {
-        input.start_recording();
+        input.keep_tokens();
         input.marking = true;
-        let read = primitives::read_definition(name, input);
+        let read = primitives::read_definition(cmd_name, input);
         input.marking = false;
-        // Recording only lets an argument given back at the end of the
-        // input return to its own places.
-        input.take_recorded();
+        let consumed = input.take_kept_tokens();
         match read {
-            Some(def_kind) => {
+            Ok(def_kind) => {
                 match def_kind {
                     DefinitionKind::NewCommand {
                         name,
@@ -1147,8 +1521,9 @@ impl Engine {
                         // The body is expanded on the input stack (see
                         // `Engine::finish`) as produced text, so a body
                         // over the token limit undoes the whole use that
-                        // defined it and its document text is kept. A
-                        // refused body is defined unexpanded.
+                        // defined it and keeps any prior definition. When an
+                        // `\edef` itself is undone/refused, do not register an
+                        // unexpanded definition.
                         if self.may_expand(place, None, false, input) {
                             let collect = Collect::Edef {
                                 name,
@@ -1161,19 +1536,20 @@ impl Engine {
                             input.push_expansion(body, place.level + 1, expansion, Some(collect));
                             return;
                         }
-                        let def = MacroDef::from_signature(signature, body);
-                        if is_global {
-                            self.state.db.define_global(name, def);
-                        } else {
-                            self.state.db.define(name, def);
+                        if place.doc {
+                            if is_global {
+                                result.push(TexToken::ControlSeq("global".to_string()));
+                            }
+                            result.push(TexToken::ControlSeq(cmd_name.to_string()));
+                            result.extend(consumed);
                         }
                     }
                     DefinitionKind::Let { name, target } => {
-                        if let Some(def) = self.state.db.get(&target).cloned() {
+                        if let Some(target_def) = self.state.db.get(&target).cloned() {
                             if is_global {
-                                self.state.db.define_global(name.clone(), def);
+                                self.state.db.define_global(name.clone(), target_def);
                             } else {
-                                self.state.db.define(name.clone(), def);
+                                self.state.db.define(name.clone(), target_def);
                             }
                         } else {
                             // Target not found - warn user that \let to built-in commands doesn't work
@@ -1308,7 +1684,35 @@ impl Engine {
                     }
                 }
             }
-            None => {
+            Err(DefinitionError::RunawayArgument {
+                end_char,
+                depth,
+                remaining_optional,
+                remaining_groups,
+            }) => {
+                self.push_warning(EngineWarning::ArgumentParsingFailed {
+                    macro_name: cmd_name.to_string(),
+                    error_kind: ArgumentErrorType::RunawayArgument,
+                });
+                if is_global {
+                    result.push(TexToken::ControlSeq("global".to_string()));
+                }
+                result.push(TexToken::ControlSeq(cmd_name.to_string()));
+                result.extend(consumed);
+                Self::isolate_runaway_tail(
+                    input,
+                    RunawayTail {
+                        finish: RunawayFinish::Group { end_char, depth },
+                        remaining: RemainingSignature::Undelimited {
+                            optional: remaining_optional,
+                            count: remaining_groups,
+                            braced_only: true,
+                        },
+                    },
+                    result,
+                );
+            }
+            Err(DefinitionError::Malformed) => {
                 // A malformed definition is dropped, with the tokens read for it
             }
         }
@@ -1372,6 +1776,19 @@ impl Engine {
             result.extend(self.emit_begin_env_tokens(env_name));
             return;
         };
+        if iter.refusing {
+            let rem = iter.take_refused_remaining();
+            if place.doc {
+                result.extend(self.emit_begin_env_tokens(env_name));
+                iter.drain_raw_tokens(rem, result);
+            } else {
+                let mut sink = Vec::new();
+                iter.drain_raw_tokens(rem, &mut sink);
+            }
+            self.state.db.push_scope();
+            iter.open_raw_env(env_name);
+            return;
+        }
         let Some((parsed, _)) = self.read_use(iter, &macro_def, place, env_name) else {
             self.state.db.push_scope();
             result.push(TexToken::BeginGroup);
@@ -1388,14 +1805,19 @@ impl Engine {
                     iter.open_env(env_name);
                 }
             }
-            Err((err, consumed)) => {
-                let error_kind = Self::convert_macro_error(&err);
+            Err(args_err) => {
+                let error_kind = Self::convert_macro_error(&args_err.error);
                 self.push_warning(EngineWarning::ArgumentParsingFailed {
                     macro_name: env_name.to_string(),
                     error_kind,
                 });
                 result.extend(self.emit_begin_env_tokens(env_name));
-                result.extend(consumed);
+                result.extend(args_err.consumed);
+                if let Some(tail) = args_err.tail {
+                    Self::isolate_runaway_tail(iter, tail, result);
+                }
+                self.state.db.push_scope();
+                iter.open_raw_env(env_name);
             }
         }
     }
@@ -1414,8 +1836,13 @@ impl Engine {
         place: &Place,
         result: &mut Vec<TexToken>,
     ) {
+        if iter.top_matching_env_is_raw(env_name) {
+            self.close_env(env_name, iter, result);
+            result.extend(self.emit_end_env_tokens(env_name));
+            return;
+        }
         let end_macro_name = format!("end{}", env_name);
-        let Some(macro_def) = self.state.db.get(&end_macro_name).cloned() else {
+        let Some(end_def) = self.state.db.get(&end_macro_name).cloned() else {
             result.extend(self.emit_end_env_tokens(env_name));
             return;
         };
@@ -1423,14 +1850,14 @@ impl Engine {
             self.close_env(env_name, iter, result);
             return;
         }
-        let cost = macro_def
+        let cost = end_def
             .body
             .as_slice()
             .iter()
             .filter(|t| **t != BOUNDARY)
             .count();
         if self.charge(cost, &end_macro_name, place, iter) {
-            let body = Runs::of(macro_def.body.into_inner(), false).finish();
+            let body = Runs::of(end_def.body.as_slice().to_vec(), false).finish();
             let expansion =
                 iter.new_expansion(Some(&end_macro_name), place.level, place.src.clone());
             let collect = Collect::EndEnv {
@@ -1478,32 +1905,37 @@ impl Engine {
         name: &str,
         iter: &mut InputStack,
         place: &Place,
-    ) -> Option<Vec<(TexToken, Place)>> {
+    ) -> SpecialMacroResult {
         match name {
             "xspace" => {
                 // xspace inserts a space if the next token is alphanumeric
                 let insert_space =
                     matches!(iter.peek_token(), Some(TexToken::Char(c)) if c.is_alphanumeric());
                 if insert_space {
-                    Some(vec![(TexToken::Space, place.clone())])
+                    Some(Ok(vec![(TexToken::Space, place.clone())]))
                 } else {
-                    Some(Vec::new())
+                    Some(Ok(Vec::new()))
                 }
             }
-            "iftrue" => Some(self.handle_if_conditional(true, iter)),
-            "iffalse" => Some(self.handle_if_conditional(false, iter)),
-            "ifmmode" => Some(self.handle_if_conditional(self.config.math_mode, iter)),
-            "ifx" => self.handle_ifx(iter),
+            "iftrue" => Some(Ok(self.handle_if_conditional(true, iter))),
+            "iffalse" => Some(Ok(self.handle_if_conditional(false, iter))),
+            "ifmmode" => Some(Ok(self.handle_if_conditional(self.config.math_mode, iter))),
+            "ifx" => self.handle_ifx(iter).map(Ok),
             "ifstrequal" => {
                 iter.start_recording();
-                let (branch, span) = self.handle_ifstrequal(iter);
+                let res = self.handle_ifstrequal(iter);
                 let places = iter.take_recorded();
-                // Each token of the branch at the place it was read at
-                let places = places.get(span).unwrap_or_default().iter().cloned();
-                let places = places.chain(std::iter::repeat(place.clone()));
-                Some(branch.into_inner().into_iter().zip(places).collect())
+                match res {
+                    Ok((branch, span)) => {
+                        // Each token of the branch at the place it was read at
+                        let places = places.get(span).unwrap_or_default().iter().cloned();
+                        let places = places.chain(std::iter::repeat(place.clone()));
+                        Some(Ok(branch.into_inner().into_iter().zip(places).collect()))
+                    }
+                    Err(args_err) => Some(Err((args_err, places))),
+                }
             }
-            "else" | "fi" => Some(Vec::new()),
+            "else" | "fi" => Some(Ok(Vec::new())),
             _ => None,
         }
     }
@@ -1550,19 +1982,53 @@ impl Engine {
 
     /// Handle \ifstrequal{str1}{str2}{true}{false}: the selected branch, and
     /// where its tokens are among the places recorded.
-    fn handle_ifstrequal(&self, iter: &mut InputStack) -> (TokenList, Range<usize>) {
-        let (str1, _) = read_recorded_argument(iter);
-        let (str2, _) = read_recorded_argument(iter);
-        let true_branch = read_recorded_argument(iter);
-        let false_branch = read_recorded_argument(iter);
+    fn handle_ifstrequal(
+        &self,
+        iter: &mut InputStack,
+    ) -> Result<(TokenList, Range<usize>), ArgsError> {
+        let mut consumed = Vec::new();
+        let mut parsed_args: [Option<TokenList>; 4] = [None, None, None, None];
+        let mut branches: [Option<(TokenList, Range<usize>)>; 2] = [None, None];
+        for i in 0..4usize {
+            match self.read_recorded_tracked_argument(iter, &mut consumed) {
+                Ok((arg, span)) => {
+                    if i < 2 {
+                        parsed_args[i] = Some(arg);
+                    } else {
+                        branches[i - 2] = Some((arg, span));
+                    }
+                }
+                Err((error, depth)) => {
+                    return Err(ArgsError {
+                        error,
+                        consumed,
+                        tail: Some(RunawayTail {
+                            finish: RunawayFinish::Group {
+                                end_char: None,
+                                depth,
+                            },
+                            remaining: RemainingSignature::Undelimited {
+                                optional: 0,
+                                count: 3 - i,
+                                braced_only: false,
+                            },
+                        }),
+                    });
+                }
+            }
+        }
+        let str1 = parsed_args[0].take().expect("slot 0 populated");
+        let str2 = parsed_args[1].take().expect("slot 1 populated");
+        let true_branch = branches[0].take().expect("branch 0 populated");
+        let false_branch = branches[1].take().expect("branch 1 populated");
 
         let str1_text: String = str1.as_slice().iter().map(|t| format!("{}", t)).collect();
         let str2_text: String = str2.as_slice().iter().map(|t| format!("{}", t)).collect();
 
         if str1_text.trim() == str2_text.trim() {
-            true_branch
+            Ok(true_branch)
         } else {
-            false_branch
+            Ok(false_branch)
         }
     }
 
@@ -1602,8 +2068,14 @@ impl Engine {
                 // Then check if they have the same definition
                 match (self.state.db.get(name1), self.state.db.get(name2)) {
                     (Some(def1), Some(def2)) => {
-                        // Compare definitions: same signature and same body
-                        def1.signature == def2.signature && def1.body == def2.body
+                        // Compare definitions: same signature and same body (ignoring internal `@` boundaries)
+                        def1.signature == def2.signature
+                            && def1
+                                .body
+                                .as_slice()
+                                .iter()
+                                .filter(|t| **t != BOUNDARY)
+                                .eq(def2.body.as_slice().iter().filter(|t| **t != BOUNDARY))
                     }
                     (None, None) => {
                         // Both undefined - considered equal if same name (already checked above)
@@ -1729,14 +2201,45 @@ impl Engine {
             MacroSignature::Simple(num_args) => {
                 let mut args = Vec::new();
                 let mut spans = Vec::new();
+                let mut consumed = Vec::new();
                 let mut default_used = false;
 
                 let start_idx = if macro_def.default_arg.is_some() {
-                    utils::skip_spaces_in(iter);
+                    while let Some(t) = iter.peek_token() {
+                        if matches!(t, TexToken::Space | TexToken::Comment(_)) {
+                            // SAFETY: peek_token() returned Some above
+                            consumed.push(iter.next().expect("peek succeeded"));
+                        } else {
+                            break;
+                        }
+                    }
                     if iter.peek_token() == Some(&TexToken::Char('[')) {
-                        iter.next();
+                        // SAFETY: peek_token() returned Some(Char('[')) above
+                        consumed.push(iter.next().expect("peek succeeded"));
                         let start = iter.recorded_len();
-                        let arg = utils::read_until_char_in(iter, ']');
+                        let (arg, status) = utils::read_until_char_checked(iter, ']');
+                        consumed.extend(arg.as_slice().iter().cloned());
+                        match status {
+                            utils::ReadLimit::Closed => consumed.push(TexToken::Char(']')),
+                            utils::ReadLimit::Eof => {}
+                            utils::ReadLimit::LimitExceeded { depth } => {
+                                return Err(ArgsError {
+                                    error: MacroError::RunawayArgument,
+                                    consumed,
+                                    tail: Some(RunawayTail {
+                                        finish: RunawayFinish::Group {
+                                            end_char: Some(']'),
+                                            depth,
+                                        },
+                                        remaining: RemainingSignature::Undelimited {
+                                            optional: 0,
+                                            count: (*num_args as usize).saturating_sub(1),
+                                            braced_only: false,
+                                        },
+                                    }),
+                                });
+                            }
+                        }
                         spans.push(Some(start..start + arg.len()));
                         args.push(arg);
                     } else if let Some(default) = &macro_def.default_arg {
@@ -1749,16 +2252,37 @@ impl Engine {
                     0
                 };
 
-                for _ in start_idx..*num_args {
-                    let (arg, span) = read_recorded_argument(iter);
+                for arg_idx in start_idx..*num_args {
+                    let (arg, span) = match self.read_recorded_tracked_argument(iter, &mut consumed)
+                    {
+                        Ok(res) => res,
+                        Err((error, depth)) => {
+                            return Err(ArgsError {
+                                error,
+                                consumed,
+                                tail: Some(RunawayTail {
+                                    finish: RunawayFinish::Group {
+                                        end_char: None,
+                                        depth,
+                                    },
+                                    remaining: RemainingSignature::Undelimited {
+                                        optional: 0,
+                                        count: (*num_args as usize)
+                                            .saturating_sub(arg_idx as usize + 1),
+                                        braced_only: false,
+                                    },
+                                }),
+                            });
+                        }
+                    };
                     spans.push(Some(span));
                     args.push(arg);
                 }
 
                 Ok((args, default_used, spans))
             }
-            MacroSignature::Pattern(parts) => self
-                .parse_arguments_pattern(iter, parts)
+            MacroSignature::Pattern(_) => self
+                .parse_arguments_pattern(iter, macro_def)
                 .map(|(args, spans)| (args, false, spans)),
         }
     }
@@ -1767,8 +2291,11 @@ impl Engine {
     fn parse_arguments_pattern(
         &self,
         iter: &mut InputStack,
-        parts: &[PatternPart],
+        macro_def: &MacroDef,
     ) -> Result<(Vec<TokenList>, Vec<Span>), ArgsError> {
+        let MacroSignature::Pattern(parts) = &macro_def.signature else {
+            return Ok((vec![TokenList::new(); 9], vec![None; 9]));
+        };
         // Pre-allocate args (max 9 arguments in TeX)
         let mut args: Vec<TokenList> = vec![TokenList::new(); 9];
         let mut spans: Vec<Span> = vec![None; 9];
@@ -1805,10 +2332,20 @@ impl Engine {
                             Some(tok) => {
                                 consumed.push(tok.clone());
                                 if tok != *exp_token {
-                                    return Err((MacroError::PatternMismatch, consumed));
+                                    return Err(ArgsError {
+                                        error: MacroError::PatternMismatch,
+                                        consumed,
+                                        tail: None,
+                                    });
                                 }
                             }
-                            None => return Err((MacroError::RunawayArgument, consumed)),
+                            None => {
+                                return Err(ArgsError {
+                                    error: MacroError::RunawayArgument,
+                                    consumed,
+                                    tail: None,
+                                });
+                            }
                         }
                     }
                 }
@@ -1831,24 +2368,46 @@ impl Engine {
                                     // Skip the next Literal part since we already consumed the delimiter
                                     skip_next = true;
                                 }
-                                Err(e) => return Err((e, consumed)),
+                                Err((error, tail_tokens)) => {
+                                    return Err(ArgsError {
+                                        error,
+                                        consumed,
+                                        tail: tail_tokens.map(|count| RunawayTail {
+                                            finish: RunawayFinish::ExactTokens(count),
+                                            remaining: RemainingSignature::Pattern {
+                                                def: Box::new(macro_def.clone()),
+                                                start_idx: idx + 2,
+                                            },
+                                        }),
+                                    });
+                                }
                             }
                         }
                         _ => {
                             // Undelimited argument (standard brace-delimited or single token)
-                            let start = iter.recorded_len();
-                            let (arg_tokens, arg_consumed) = self.read_argument_tracked(iter);
-                            let skipped = arg_consumed
-                                .iter()
-                                .take_while(|t| matches!(t, TexToken::Space | TexToken::Comment(_)))
-                                .count();
-                            let braced = arg_consumed.get(skipped) == Some(&TexToken::BeginGroup);
-                            let start = start + skipped + usize::from(braced);
-                            consumed.extend(arg_consumed);
+                            let (arg, span) =
+                                match self.read_recorded_tracked_argument(iter, &mut consumed) {
+                                    Ok(res) => res,
+                                    Err((error, depth)) => {
+                                        return Err(ArgsError {
+                                            error,
+                                            consumed,
+                                            tail: Some(RunawayTail {
+                                                finish: RunawayFinish::Group {
+                                                    end_char: None,
+                                                    depth,
+                                                },
+                                                remaining: RemainingSignature::Pattern {
+                                                    def: Box::new(macro_def.clone()),
+                                                    start_idx: idx + 1,
+                                                },
+                                            }),
+                                        });
+                                    }
+                                };
                             if *arg_idx > 0 && (*arg_idx as usize) <= 9 {
-                                spans[(*arg_idx as usize) - 1] =
-                                    Some(start..start + arg_tokens.len());
-                                args[(*arg_idx as usize) - 1] = TokenList::from_vec(arg_tokens);
+                                spans[(*arg_idx as usize) - 1] = Some(span);
+                                args[(*arg_idx as usize) - 1] = arg;
                             }
                         }
                     }
@@ -1859,11 +2418,34 @@ impl Engine {
         Ok((args, spans))
     }
 
-    /// Read a single argument and track consumed tokens
+    /// Read a recorded argument, tracking consumed tokens and propagating
+    /// `(RunawayArgument, depth)`.
+    fn read_recorded_tracked_argument(
+        &self,
+        iter: &mut InputStack,
+        consumed: &mut Vec<TexToken>,
+    ) -> Result<(TokenList, Range<usize>), (MacroError, usize)> {
+        let start = iter.recorded_len();
+        let (arg_tokens, arg_consumed, status) = self.read_argument_tracked(iter);
+        let skipped = arg_consumed
+            .iter()
+            .take_while(|t| matches!(t, TexToken::Space | TexToken::Comment(_)))
+            .count();
+        let braced = arg_consumed.get(skipped) == Some(&TexToken::BeginGroup);
+        let start = start + skipped + usize::from(braced);
+        consumed.extend(arg_consumed);
+        if let utils::ReadLimit::LimitExceeded { depth } = status {
+            return Err((MacroError::RunawayArgument, depth));
+        }
+        let span = start..start + arg_tokens.len();
+        Ok((TokenList::from_vec(arg_tokens), span))
+    }
+
+    /// Read a single argument and track consumed tokens and safety-limit status.
     fn read_argument_tracked<S: TokenSource>(
         &self,
         iter: &mut S,
-    ) -> (Vec<TexToken>, Vec<TexToken>) {
+    ) -> (Vec<TexToken>, Vec<TexToken>, utils::ReadLimit) {
         let mut consumed = Vec::new();
 
         // Skip spaces
@@ -1876,36 +2458,45 @@ impl Engine {
             }
         }
 
-        let content = match iter.peek_token() {
+        match iter.peek_token() {
             Some(TexToken::BeginGroup) => {
                 // SAFETY: peek() returned Some(BeginGroup), so next() is guaranteed to return Some
                 consumed.push(iter.next().expect("peek succeeded")); // {
-                let (group_content, group_consumed) = self.read_balanced_group_tracked(iter);
+                let (group_content, group_consumed, status) =
+                    self.read_balanced_group_tracked(iter);
                 consumed.extend(group_consumed);
-                group_content
+                (group_content, consumed, status)
             }
             Some(_) => {
                 // SAFETY: peek() returned Some, so next() is guaranteed to return Some
                 let token = iter.next().expect("peek succeeded");
                 consumed.push(token.clone());
-                vec![token]
+                (vec![token], consumed, utils::ReadLimit::Closed)
             }
-            None => Vec::new(),
-        };
-
-        (content, consumed)
+            None => (Vec::new(), consumed, utils::ReadLimit::Eof),
+        }
     }
 
-    /// Read a balanced group and track consumed tokens
-    fn read_balanced_group_tracked<I>(&self, iter: &mut I) -> (Vec<TexToken>, Vec<TexToken>)
-    where
-        I: Iterator<Item = TexToken>,
-    {
+    /// Read a balanced group and track consumed tokens, up to `MAX_ARG_TOKENS` content tokens.
+    fn read_balanced_group_tracked<S: TokenSource>(
+        &self,
+        iter: &mut S,
+    ) -> (Vec<TexToken>, Vec<TexToken>, utils::ReadLimit) {
         let mut content = Vec::new();
         let mut consumed = Vec::new();
         let mut depth = 1;
 
-        for token in iter.by_ref() {
+        while let Some(next) = iter.peek_token() {
+            if matches!(next, TexToken::EndGroup) && depth == 1 {
+                // SAFETY: peek_token() returned Some(EndGroup) above
+                consumed.push(iter.next().expect("peek succeeded"));
+                return (content, consumed, utils::ReadLimit::Closed);
+            }
+            if content.len() >= utils::MAX_ARG_TOKENS {
+                return (content, consumed, utils::ReadLimit::LimitExceeded { depth });
+            }
+            // SAFETY: peek_token() returned Some above
+            let token = iter.next().expect("peek succeeded");
             consumed.push(token.clone());
             match token {
                 TexToken::BeginGroup => {
@@ -1914,9 +2505,6 @@ impl Engine {
                 }
                 TexToken::EndGroup => {
                     depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
                     content.push(token);
                 }
                 _ => {
@@ -1925,102 +2513,76 @@ impl Engine {
             }
         }
 
-        (content, consumed)
+        (content, consumed, utils::ReadLimit::Eof)
     }
 
     /// Read tokens until delimiter is found (respecting brace depth)
-    fn read_delimited_argument<S: TokenSource>(
+    fn read_delimited_argument(
         &self,
-        iter: &mut S,
+        iter: &mut InputStack,
         delimiter: &[TexToken],
         consumed: &mut Vec<TexToken>,
-    ) -> Result<Vec<TexToken>, MacroError> {
-        let mut arg_content = Vec::new();
-        let mut depth: i32 = 0;
-        let mut count = 0;
-        // Where a limited reader gives up (see `TokenSource::unbounded`)
-        let mut cut = None;
-
-        loop {
-            if count > utils::MAX_ARG_TOKENS {
-                if !iter.unbounded() {
-                    return Err(MacroError::RunawayArgument);
+    ) -> Result<Vec<TexToken>, (MacroError, Option<usize>)> {
+        match iter.find_delimited_match(delimiter) {
+            Some(arg_len) if arg_len <= utils::MAX_ARG_TOKENS => {
+                let mut arg_content = Vec::with_capacity(arg_len);
+                for _ in 0..arg_len {
+                    let Some(tok) = iter.next() else {
+                        return Err((MacroError::RunawayArgument, None));
+                    };
+                    consumed.push(tok.clone());
+                    arg_content.push(tok);
                 }
-                cut.get_or_insert(consumed.len());
+                for _ in delimiter {
+                    if let Some(tok) = iter.next() {
+                        consumed.push(tok);
+                    }
+                }
+                Ok(arg_content)
             }
-
-            // At depth 0, try to match delimiter
-            if depth == 0 && !delimiter.is_empty() {
-                // Check if first delimiter token matches
-                if let Some(first_delim) = delimiter.first() {
-                    if let Some(next) = iter.peek_token() {
-                        if next == first_delim {
-                            // Potential match - try to match entire delimiter
-                            let mut match_buffer = Vec::new();
-                            let mut matched = true;
-
-                            for expected in delimiter {
-                                if let Some(tok) = iter.next() {
-                                    match_buffer.push(tok.clone());
-                                    if tok != *expected {
-                                        matched = false;
-                                        break;
-                                    }
-                                } else {
-                                    matched = false;
-                                    break;
-                                }
-                            }
-
-                            if matched {
-                                // Full match - delimiter found
-                                consumed.extend(match_buffer);
-                                return Ok(arg_content);
-                            } else {
-                                // Partial match - these tokens are part of argument
-                                for tok in match_buffer {
-                                    consumed.push(tok.clone());
-                                    match &tok {
-                                        TexToken::BeginGroup => depth += 1,
-                                        TexToken::EndGroup => depth = (depth - 1).max(0),
-                                        _ => {}
-                                    }
-                                    arg_content.push(tok);
-                                }
-                                count += 1;
-                                continue;
-                            }
-                        }
-                    }
+            Some(arg_len) => {
+                for _ in 0..utils::MAX_ARG_TOKENS {
+                    let Some(tok) = iter.next() else {
+                        return Err((MacroError::RunawayArgument, None));
+                    };
+                    consumed.push(tok);
                 }
+                Err((
+                    MacroError::RunawayArgument,
+                    Some((arg_len - utils::MAX_ARG_TOKENS) + delimiter.len()),
+                ))
             }
-
-            // Normal token reading
-            if let Some(token) = iter.next() {
-                consumed.push(token.clone());
-                match &token {
-                    TexToken::BeginGroup => {
-                        depth += 1;
-                        arg_content.push(token);
-                    }
-                    TexToken::EndGroup => {
-                        depth = (depth - 1).max(0);
-                        arg_content.push(token);
-                    }
-                    _ => {
-                        arg_content.push(token);
-                    }
+            None => {
+                for _ in 0..utils::MAX_ARG_TOKENS {
+                    let Some(tok) = iter.next() else {
+                        break;
+                    };
+                    consumed.push(tok);
                 }
-                count += 1;
-            } else {
-                // The input ended: what a limited reader would not have
-                // read is read again
-                if let Some(cut) = cut {
-                    iter.give_back(consumed.split_off(cut));
-                }
-                return Err(MacroError::RunawayArgument);
+                Err((MacroError::RunawayArgument, None))
             }
         }
+    }
+
+    fn call_level(
+        &self,
+        input: &InputStack,
+        place: &Place,
+        places: &[Place],
+    ) -> (usize, Option<Rc<Expansion>>, Option<usize>) {
+        let lower = places
+            .iter()
+            .filter(|p| p.doc && !p.arg_reset && p.level < place.level)
+            .map(|p| p.level)
+            .min();
+        let (level, parent) = match (lower, &place.src) {
+            (Some(lower), _) => (lower + 1, None),
+            (None, Some(caller)) if caller.is_exhausted() && input.progressed(caller) => {
+                (place.level, caller.parent.clone())
+            }
+            (None, src) => (place.level + 1, src.clone()),
+        };
+        (level, parent, lower)
     }
 
     /// Read the arguments of a use of `macro_def`, read at `place`, from
@@ -2042,26 +2604,19 @@ impl Engine {
         macro_def: &MacroDef,
         place: &Place,
     ) -> (Result<Args, ArgsError>, Vec<Place>) {
-        let level = place.level;
         input.start_recording();
         let parsed = self.parse_arguments(input, macro_def);
-        let places = input.take_recorded();
-        let lower = places
-            .iter()
-            .filter(|p| p.doc && p.level < level)
-            .map(|p| p.level)
-            .min();
+        let mut places = input.take_recorded();
+        let (call_level, parent, lower) = self.call_level(input, place, &places);
         if lower.is_some() && parsed.is_ok() {
             input.start_top_level();
             self.context.current_token_count = 0;
-        }
-        let (level, parent) = match (lower, &place.src) {
-            (Some(lower), _) => (lower + 1, None),
-            (None, Some(caller)) if caller.is_exhausted() && input.progressed(caller) => {
-                (level, caller.parent.clone())
+            for p in &mut places {
+                if p.doc && !p.arg_reset && p.level < place.level {
+                    p.arg_reset = true;
+                }
             }
-            (None, src) => (level + 1, src.clone()),
-        };
+        }
         let places_of = |span: Span| {
             span.and_then(|span| places.get(span))
                 .unwrap_or_default()
@@ -2071,7 +2626,7 @@ impl Engine {
             list,
             default_used,
             places: spans.into_iter().map(places_of).collect(),
-            level,
+            level: call_level,
             parent,
         });
         (parsed, places)
@@ -2084,7 +2639,7 @@ impl Engine {
     /// further copies and a default argument are not. Every copy of an
     /// argument is a run of its own (and so is every part of it read from a
     /// frame of its own), so `@` is never glued across them.
-    fn substitute_args(&self, body: &TokenList, args: &Args) -> Vec<(Vec<TexToken>, bool)> {
+    fn substitute_args(&self, body: &TokenList, args: &Args) -> Vec<Run> {
         let mut copied = vec![false; args.list.len()];
         let mut runs = Runs::default();
         for token in body.as_slice() {
@@ -2097,8 +2652,10 @@ impl Engine {
                         runs.split();
                         for (i, t) in arg.as_slice().iter().enumerate() {
                             let place = places.get(i);
-                            let doc = first && place.is_some_and(|p| p.doc);
-                            runs.push(t.clone(), doc, place.is_some_and(|p| p.sep));
+                            let raw = place.is_some_and(|p| p.raw);
+                            let doc = !raw && first && place.is_some_and(|p| p.doc);
+                            let arg_reset = doc && place.is_some_and(|p| p.arg_reset);
+                            runs.push(t.clone(), doc, arg_reset, raw, place.is_some_and(|p| p.sep));
                         }
                         runs.split();
                     }
@@ -2108,9 +2665,9 @@ impl Engine {
                     // This is the key mechanism for nested macro definitions:
                     // \def\outer#1{\def\inner##1{##1 and #1}}
                     // When \outer is expanded, ##1 becomes #1 for \inner.
-                    runs.push(TexToken::Param(*n), false, false);
+                    runs.push(TexToken::Param(*n), false, false, false, false);
                 }
-                _ => runs.push(token.clone(), false, false),
+                _ => runs.push(token.clone(), false, false, false, false),
             }
         }
         runs.finish()

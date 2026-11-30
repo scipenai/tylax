@@ -34,10 +34,16 @@
 
 use super::primitives::MacroSignature;
 use super::token::TexToken;
-use super::utils::{TokenSource, MAX_ARG_TOKENS};
+use super::utils::TokenSource;
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
+
+const MAX_UNDONE_ENTRIES: usize = 64;
+const MAX_UNDONE_PER_NAME: usize = 4;
+const MAX_UNDONE_LOG_TOKENS: usize = 256;
+const MAX_UNDONE_TOTAL_TOKENS: usize = 4_096;
 
 /// Marks, in the tokens of the document and of macro bodies, where a space
 /// separated a control word from the `@` after it (see
@@ -146,13 +152,17 @@ impl Drop for Expansion {
 }
 
 /// Where a token comes from: the nesting level and the expansion that
-/// produced it, and whether it is document text. A token read from the
-/// stack also tells whether it starts the frame it was read from (`sep`):
-/// nothing written before it can be glued to it.
+/// produced it, whether it is document text, whether that document text
+/// has already reset the `max_tokens` budget once via argument passing, and
+/// whether the token is isolated raw output from a failed expansion. A token
+/// read from the stack also tells whether it starts the frame it was read from
+/// (`sep`): nothing written before it can be glued to it.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Place {
     pub(crate) level: usize,
     pub(crate) doc: bool,
+    pub(crate) arg_reset: bool,
+    pub(crate) raw: bool,
     pub(crate) src: Option<Rc<Expansion>>,
     pub(crate) sep: bool,
 }
@@ -178,6 +188,8 @@ impl Place {
         Place {
             level: self.level.max(other.level),
             doc: self.doc && other.doc,
+            arg_reset: self.arg_reset || other.arg_reset,
+            raw: self.raw || other.raw,
             src: deeper,
             sep: false,
         }
@@ -214,25 +226,37 @@ impl Place {
     }
 
     /// What the place is compared by when replaying an undone expansion.
-    fn key(&self) -> (usize, bool) {
-        (self.level, self.doc)
+    fn key(&self) -> (usize, bool, bool, bool) {
+        (self.level, self.doc, self.arg_reset, self.raw)
     }
 
     fn bare(&self) -> Place {
         Place {
             level: self.level,
             doc: self.doc,
+            arg_reset: self.arg_reset,
+            raw: self.raw,
             ..Place::default()
         }
     }
 }
 
-/// Builds the frames of a replacement text: runs of tokens that are document
-/// text or not, a new run starting wherever tokens were not written next to
-/// each other (a [`BOUNDARY`], or a token that started its frame).
+/// A run of tokens sharing `doc`, `arg_reset`, and `raw` status (see [`Runs`]).
+#[derive(Debug)]
+pub(crate) struct Run {
+    pub(crate) tokens: Vec<TexToken>,
+    pub(crate) doc: bool,
+    pub(crate) arg_reset: bool,
+    pub(crate) raw: bool,
+}
+
+/// Builds the frames of a replacement text: runs of tokens that share `doc`,
+/// `arg_reset`, and `raw` status, a new run starting wherever tokens were not
+/// written next to each other (a [`BOUNDARY`], or a token that started its
+/// frame).
 #[derive(Debug, Default)]
 pub(crate) struct Runs {
-    runs: Vec<(Vec<TexToken>, bool)>,
+    runs: Vec<Run>,
     open: bool,
 }
 
@@ -241,21 +265,41 @@ impl Runs {
     pub(crate) fn of(tokens: impl IntoIterator<Item = TexToken>, doc: bool) -> Self {
         let mut runs = Runs::default();
         for token in tokens {
-            runs.push(token, doc, false);
+            runs.push(token, doc, false, false, false);
         }
         runs
     }
 
     /// Add a token; `sep` if it starts a new run whatever it follows.
-    pub(crate) fn push(&mut self, token: TexToken, doc: bool, sep: bool) {
+    pub(crate) fn push(
+        &mut self,
+        token: TexToken,
+        doc: bool,
+        arg_reset: bool,
+        raw: bool,
+        sep: bool,
+    ) {
         if token == BOUNDARY {
             self.split();
             return;
         }
         match self.runs.last_mut() {
-            Some((run, run_doc)) if self.open && !sep && *run_doc == doc => run.push(token),
+            Some(run)
+                if self.open
+                    && !sep
+                    && run.doc == doc
+                    && run.arg_reset == arg_reset
+                    && run.raw == raw =>
+            {
+                run.tokens.push(token)
+            }
             _ => {
-                self.runs.push((vec![token], doc));
+                self.runs.push(Run {
+                    tokens: vec![token],
+                    doc,
+                    arg_reset,
+                    raw,
+                });
                 self.open = true;
             }
         }
@@ -266,7 +310,7 @@ impl Runs {
         self.open = false;
     }
 
-    pub(crate) fn finish(self) -> Vec<(Vec<TexToken>, bool)> {
+    pub(crate) fn finish(self) -> Vec<Run> {
         self.runs
     }
 }
@@ -302,6 +346,22 @@ struct Undone {
     generation: u64,
     math_mode: bool,
     runaway: bool,
+    eat_all: bool,
+}
+
+fn kmp_prefix_table(pattern: &[TexToken]) -> Vec<usize> {
+    let mut lps = vec![0usize; pattern.len()];
+    let mut prefix = 0usize;
+    for i in 1..pattern.len() {
+        while prefix > 0 && pattern[i] != pattern[prefix] {
+            prefix = lps[prefix - 1];
+        }
+        if pattern[i] == pattern[prefix] {
+            prefix += 1;
+            lps[i] = prefix;
+        }
+    }
+    lps
 }
 
 /// A name refused within an expansion: from level `from` on, as long as the
@@ -347,7 +407,15 @@ struct Name {
 #[derive(Debug)]
 struct Env {
     name: String,
+    raw: bool,
     up: Option<Rc<Env>>,
+}
+
+/// Counts of environments closed by [`InputStack::close_env`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ClosedEnvs {
+    pub(crate) expanded: usize,
+    pub(crate) total: usize,
 }
 
 impl Drop for Env {
@@ -402,8 +470,6 @@ pub(crate) struct InputStack {
     /// Tokens read since [`InputStack::keep_tokens`].
     kept: Option<Vec<TexToken>>,
     at_letter: bool,
-    /// An argument ran into the end of the input (see [`TokenSource`]).
-    ran_off_end: bool,
     /// A definition is being read: its bodies keep [`BOUNDARY`]s.
     pub(crate) marking: bool,
     /// Serial number of the next frame, number of tokens read, and for the
@@ -424,6 +490,8 @@ pub(crate) struct InputStack {
     live: usize,
     /// Tokens read from below `base` since the checkpoint.
     log: Vec<(TexToken, Place)>,
+    /// Skip recording rollback tokens while isolating closed over-limit tails.
+    suppress_log: bool,
     /// The end of the input (or of a collecting frame below `base`) was
     /// reached since the checkpoint.
     hit_end: bool,
@@ -431,6 +499,14 @@ pub(crate) struct InputStack {
     pub(crate) checkpoint: Checkpoint,
     /// Expansions undone for exceeding the token limit, by first token.
     undone: HashMap<String, Vec<Undone>>,
+    undone_generation: u64,
+    undone_entries: usize,
+    undone_tokens: usize,
+    /// Remaining argument tokens belonging to the currently replayed undone
+    /// invocation, drained verbatim instead of executing as document body.
+    pub(crate) refused_remaining: usize,
+    /// Whether `\expandafter` should also drain its undone target's arguments.
+    pub(crate) refused_eat_all: bool,
     /// The token limit was exceeded: undo back to the checkpoint.
     pub(crate) exceeded: bool,
     /// ... by a runaway recursion.
@@ -461,7 +537,6 @@ impl InputStack {
             recorded: None,
             kept: None,
             at_letter: false,
-            ran_off_end: false,
             marking: false,
             next_serial: 0,
             clock: 0,
@@ -472,9 +547,15 @@ impl InputStack {
             base: 0,
             live: 0,
             log: Vec::new(),
+            suppress_log: false,
             hit_end: false,
             checkpoint: Checkpoint::default(),
             undone: HashMap::new(),
+            undone_generation: 0,
+            undone_entries: 0,
+            undone_tokens: 0,
+            refused_remaining: 0,
+            refused_eat_all: false,
             exceeded: false,
             runaway: false,
             refusing: false,
@@ -488,8 +569,8 @@ impl InputStack {
         if runs.is_empty() {
             stack.push_frame(Vec::new(), place.clone(), None);
         }
-        for (run, _) in runs.into_iter().rev() {
-            stack.push_frame(run, place.clone(), None);
+        for run in runs.into_iter().rev() {
+            stack.push_frame(run.tokens, place.clone(), None);
         }
         stack
     }
@@ -523,6 +604,30 @@ impl InputStack {
         self.push_frame(tokens, place, None);
     }
 
+    /// Put isolated `tokens` in front of the remaining input as raw tokens
+    /// that bypass macro expansion and group scoping.
+    pub(crate) fn push_raw(&mut self, tokens: Vec<TexToken>, level: usize) {
+        if tokens.is_empty() {
+            return;
+        }
+        self.drop_exhausted();
+        self.push_frame(
+            tokens,
+            Place {
+                level,
+                raw: true,
+                ..Place::default()
+            },
+            None,
+        );
+    }
+
+    /// Whether the next readable token (after `prepare_top` / `peek_token`)
+    /// comes from a raw frame.
+    pub(crate) fn top_is_raw(&self) -> bool {
+        self.frames.last().is_some_and(|f| f.place.raw)
+    }
+
     /// A new expansion of `name` (`None` for an `\edef` body), used at
     /// `level` inside `parent`; its text is pushed next (see
     /// [`InputStack::push_expansion`]).
@@ -550,22 +655,27 @@ impl InputStack {
     /// expansion.
     pub(crate) fn push_expansion(
         &mut self,
-        runs: Vec<(Vec<TexToken>, bool)>,
+        runs: Vec<Run>,
         level: usize,
         expansion: Rc<Expansion>,
         collect: Option<Collect>,
     ) {
         self.drop_exhausted();
         let owner = self.frames.len();
-        let place = |doc| Place {
+        let place = |doc, arg_reset, raw| Place {
             level,
             doc,
+            arg_reset,
+            raw,
             src: Some(expansion.clone()),
             sep: false,
         };
         let mut runs = runs.into_iter().rev();
-        let (tokens, doc) = runs.next().unwrap_or_default();
-        self.push_frame(tokens, place(doc), Some(owner));
+        let (tokens, doc, arg_reset, raw) = match runs.next() {
+            Some(run) => (run.tokens, run.doc, run.arg_reset, run.raw),
+            None => (Vec::new(), false, false, false),
+        };
+        self.push_frame(tokens, place(doc, arg_reset, raw), Some(owner));
         let frame = &mut self.frames[owner];
         if collect.is_some() {
             self.collectors += 1;
@@ -574,8 +684,12 @@ impl InputStack {
         }
         frame.origin = true;
         frame.collect = collect;
-        for (tokens, doc) in runs {
-            self.push_frame(tokens, place(doc), Some(owner));
+        for run in runs {
+            self.push_frame(
+                run.tokens,
+                place(run.doc, run.arg_reset, run.raw),
+                Some(owner),
+            );
         }
     }
 
@@ -662,33 +776,59 @@ impl InputStack {
     pub(crate) fn open_env(&mut self, name: &str) {
         self.envs = Some(Rc::new(Env {
             name: name.to_string(),
+            raw: false,
             up: self.envs.take(),
         }));
     }
 
-    /// Close environment `name`, and the environments opened inside it that
-    /// are still open; returns how many were closed (none if `name` is not
-    /// open).
-    pub(crate) fn close_env(&mut self, name: &str) -> usize {
-        let mut count = 0;
+    /// Open a failed/raw environment `name` whose begin arguments failed to
+    /// parse, so its matching `\end{name}` emits raw `\end{name}` without
+    /// closing an outer environment of the same name.
+    pub(crate) fn open_raw_env(&mut self, name: &str) {
+        self.envs = Some(Rc::new(Env {
+            name: name.to_string(),
+            raw: true,
+            up: self.envs.take(),
+        }));
+    }
+
+    /// Whether the innermost open environment matching `name` was opened raw.
+    pub(crate) fn top_matching_env_is_raw(&self, name: &str) -> bool {
         let mut env = self.envs.as_ref();
         while let Some(e) = env {
-            count += 1;
+            if e.name == name {
+                return e.raw;
+            }
+            env = e.up.as_ref();
+        }
+        false
+    }
+
+    /// Close environment `name`, and the environments opened inside it that
+    /// are still open; returns how many total and expanded environments were
+    /// closed (none if `name` is not open).
+    pub(crate) fn close_env(&mut self, name: &str) -> ClosedEnvs {
+        let mut total = 0usize;
+        let mut expanded = 0usize;
+        let mut env = self.envs.as_ref();
+        while let Some(e) = env {
+            total += 1;
+            expanded += usize::from(!e.raw);
             if e.name == name {
                 break;
             }
             env = e.up.as_ref();
         }
         if env.is_none() {
-            return 0;
+            return ClosedEnvs::default();
         }
-        for _ in 0..count {
+        for _ in 0..total {
             self.envs = self.envs.take().and_then(|e| match Rc::try_unwrap(e) {
                 Ok(mut e) => e.up.take(),
                 Err(e) => e.up.clone(),
             });
         }
-        count
+        ClosedEnvs { expanded, total }
     }
 
     /// Place of the token read last.
@@ -836,6 +976,21 @@ impl InputStack {
         self.log.extend(first);
     }
 
+    pub(crate) fn clock(&self) -> u64 {
+        self.clock
+    }
+
+    pub(crate) fn take_refused_remaining(&mut self) -> usize {
+        std::mem::take(&mut self.refused_remaining)
+    }
+
+    fn clear_undone(&mut self, generation: u64) {
+        self.undone.clear();
+        self.undone_entries = 0;
+        self.undone_tokens = 0;
+        self.undone_generation = generation;
+    }
+
     /// Undo what was read and pushed since the checkpoint: drop the frames
     /// pushed since and put back the tokens read from below it, every one at
     /// its place. Remembered if the expansion started with nothing charged
@@ -857,32 +1012,62 @@ impl InputStack {
         }
         self.envs = self.checkpoint_envs.clone();
         let log = std::mem::take(&mut self.log);
+        let refused_len = log.len();
         let checkpoint = self.checkpoint;
+        if checkpoint.generation != self.undone_generation {
+            self.clear_undone(checkpoint.generation);
+        }
         let unchanged = checkpoint.count == 0 && checkpoint.refused == 0;
-        let replayable = !self.hit_end && !checkpoint.at_letter && !self.ran_off_end;
+        let replayable = !self.hit_end && !checkpoint.at_letter;
         if let (true, true, Some((TexToken::ControlSeq(name), _))) =
             (unchanged, replayable, log.first())
         {
-            let undone = Undone {
-                next: self.upcoming().next().map(|(t, p)| (t.clone(), p.bare())),
-                tokens: log.iter().map(|(t, p)| (t.clone(), p.bare())).collect(),
-                generation: checkpoint.generation,
-                math_mode: checkpoint.math_mode,
-                runaway: self.runaway,
-            };
-            self.undone.entry(name.clone()).or_default().push(undone);
+            if log.len() <= MAX_UNDONE_LOG_TOKENS {
+                let undone = Undone {
+                    next: self.upcoming().next().map(|(t, p)| (t.clone(), p.bare())),
+                    tokens: log.iter().map(|(t, p)| (t.clone(), p.bare())).collect(),
+                    generation: checkpoint.generation,
+                    math_mode: checkpoint.math_mode,
+                    runaway: self.runaway,
+                    eat_all: self.refused_eat_all,
+                };
+                let token_cost = undone.tokens.len();
+                if let Some(list) = self.undone.get_mut(name) {
+                    while list.len() >= MAX_UNDONE_PER_NAME {
+                        let removed = list.remove(0);
+                        self.undone_entries = self.undone_entries.saturating_sub(1);
+                        self.undone_tokens =
+                            self.undone_tokens.saturating_sub(removed.tokens.len());
+                    }
+                }
+                if self.undone_entries >= MAX_UNDONE_ENTRIES
+                    || self.undone_tokens.saturating_add(token_cost) > MAX_UNDONE_TOTAL_TOKENS
+                {
+                    self.clear_undone(checkpoint.generation);
+                }
+                self.undone.entry(name.clone()).or_default().push(undone);
+                self.undone_entries += 1;
+                self.undone_tokens += token_cost;
+            }
         }
         self.runaway = false;
         self.push_leveled(log);
         self.commit(checkpoint, None);
         self.refusing = true;
+        self.refused_remaining = refused_len;
     }
 
     /// Whether the expansion of `name`, just read, was undone before in the
-    /// same state with the same tokens following; if so, whether it was a
-    /// runaway recursion.
-    pub(crate) fn was_undone(&self, name: &str, generation: u64, math_mode: bool) -> Option<bool> {
+    /// same state with the same tokens following; if so, returns `(runaway,
+    /// remaining_arg_len, eat_all)`.
+    pub(crate) fn was_undone(
+        &self,
+        name: &str,
+        generation: u64,
+        math_mode: bool,
+    ) -> Option<(bool, usize, bool)> {
         if self.undone.is_empty()
+            || self.undone_generation != generation
             || self.checkpoint.count != 0
             || self.checkpoint.at_letter
             || self.log.len() != 1
@@ -897,17 +1082,13 @@ impl InputStack {
                     && u.tokens[0].1.key() == self.place.key()
                     && self.upcoming_is(&u.tokens[1..], u.next.as_ref())
             })
-            .map(|u| u.runaway)
+            .map(|u| (u.runaway, u.tokens.len().saturating_sub(1), u.eat_all))
     }
 
     /// The tokens that will be read next, with their places, up to the end
     /// of the input or of a collecting frame.
     fn upcoming(&self) -> impl Iterator<Item = (&TexToken, &Place)> + '_ {
-        let reach = self
-            .frames
-            .iter()
-            .rposition(|f| f.collect.is_some())
-            .unwrap_or(0);
+        let reach = self.active_reach();
         self.frames[reach..]
             .iter()
             .rev()
@@ -947,7 +1128,121 @@ impl InputStack {
         }
         self.base = self.base.min(self.frames.len());
     }
+}
 
+/// Under `\makeatletter`, return `(start, suffix)` for `@` and following
+/// ASCII letters immediately ahead of `tokens[idx]` (which sits at the
+/// higher index because frames store tokens reversed), or `None` if nothing
+/// glues onto `tokens[idx]`.
+fn at_letter_glue_span(tokens: &[TexToken], idx: usize) -> Option<(usize, String)> {
+    let TexToken::ControlSeq(name) = &tokens[idx] else {
+        return None;
+    };
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphabetic() || b == b'@') {
+        return None;
+    }
+    let mut glue = name.ends_with('@');
+    let mut start = idx;
+    while start > 0 {
+        match &tokens[start - 1] {
+            TexToken::Char('@') => glue = true,
+            TexToken::Char(c) if glue && c.is_ascii_alphabetic() => {}
+            _ => break,
+        }
+        start -= 1;
+    }
+    if start == idx {
+        return None;
+    }
+    let suffix: String = tokens[start..idx]
+        .iter()
+        .rev()
+        .filter_map(|t| match t {
+            TexToken::Char(c) => Some(*c),
+            _ => None,
+        })
+        .collect();
+    Some((start, suffix))
+}
+
+fn next_glued_token<'a>(
+    tokens: &'a [TexToken],
+    idx: &mut usize,
+    raw: bool,
+    at_letter: bool,
+) -> Option<Cow<'a, TexToken>> {
+    if *idx == 0 {
+        return None;
+    }
+    *idx -= 1;
+    if at_letter && !raw {
+        if let (TexToken::ControlSeq(name), Some((start, suffix))) =
+            (&tokens[*idx], at_letter_glue_span(tokens, *idx))
+        {
+            let mut merged = String::with_capacity(name.len() + suffix.len());
+            merged.push_str(name);
+            merged.push_str(&suffix);
+            *idx = start;
+            return Some(Cow::Owned(TexToken::ControlSeq(merged)));
+        }
+    }
+    Some(Cow::Borrowed(&tokens[*idx]))
+}
+
+/// Read-only iterator over readable tokens up to any open collecting frame
+/// boundary, applying `\makeatletter` intra-frame `@`-gluing identically to
+/// [`InputStack::next`].
+#[derive(Clone)]
+pub(crate) struct UpcomingTokens<'a> {
+    frames: &'a [Frame],
+    frame_rev: usize,
+    idx: usize,
+    at_letter: bool,
+}
+
+impl<'a> UpcomingTokens<'a> {
+    fn new(frames: &'a [Frame], at_letter: bool) -> Self {
+        let idx = frames.last().map_or(0, |f| f.tokens.len());
+        Self {
+            frames,
+            frame_rev: 0,
+            idx,
+            at_letter,
+        }
+    }
+}
+
+impl<'a> Iterator for UpcomingTokens<'a> {
+    type Item = Cow<'a, TexToken>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.frame_rev >= self.frames.len() {
+                return None;
+            }
+            let frame_idx = self.frames.len() - 1 - self.frame_rev;
+            let frame = &self.frames[frame_idx];
+            if let Some(tok) = next_glued_token(
+                &frame.tokens,
+                &mut self.idx,
+                frame.place.raw,
+                self.at_letter,
+            ) {
+                return Some(tok);
+            }
+            self.frame_rev += 1;
+            self.idx = if self.frame_rev < self.frames.len() {
+                self.frames[self.frames.len() - 1 - self.frame_rev]
+                    .tokens
+                    .len()
+            } else {
+                0
+            };
+        }
+    }
+}
+
+impl InputStack {
     /// Under `\makeatletter`, glue `@` and the letters around it onto the
     /// control sequence that is about to be read (`\foo` `@` `b` `a` `r`
     /// becomes `\foo@bar`). Only tokens written right after it (in the same
@@ -958,38 +1253,236 @@ impl InputStack {
         let Some(frame) = self.frames.last_mut() else {
             return;
         };
-        let top = frame.tokens.len();
-        let Some(TexToken::ControlSeq(name)) = frame.tokens.last() else {
+        if frame.place.raw {
+            return;
+        }
+        let Some(top) = frame.tokens.len().checked_sub(1) else {
             return;
         };
-        let mut glue = name.ends_with('@');
-        let mut start = top - 1;
-        while start > 0 {
-            match &frame.tokens[start - 1] {
-                TexToken::Char('@') => glue = true,
-                TexToken::Char(c) if glue && c.is_ascii_alphabetic() => {}
-                _ => break,
-            }
-            start -= 1;
-        }
-        if start == top - 1 {
+        let Some((start, suffix)) = at_letter_glue_span(&frame.tokens, top) else {
             return;
-        }
-        let suffix: String = frame
-            .tokens
-            .drain(start..top - 1)
-            .rev()
-            .filter_map(|t| match t {
-                TexToken::Char(c) => Some(c),
-                _ => None,
-            })
-            .collect();
+        };
+        // Draining `start..top` only removes `@` and ASCII letters and keeps the
+        // glued control sequence at `start`, so `brace_index` and any
+        // `at_letter == true` `delim_filter` / `delim_eof_misses` remain valid.
+        frame.tokens.drain(start..top);
         if let Some(src) = &frame.place.src {
             src.pending.set(src.pending.get() - suffix.len());
         }
         if let Some(TexToken::ControlSeq(name)) = frame.tokens.last_mut() {
             name.push_str(&suffix);
         }
+    }
+
+    fn active_reach(&self) -> usize {
+        if self.collectors == 0 {
+            return 0;
+        }
+        self.frames
+            .iter()
+            .rposition(|f| f.collect.is_some())
+            .unwrap_or(0)
+    }
+
+    /// Iterate over readable upcoming tokens (up to any collecting frame
+    /// boundary) without mutating stack state or logs.
+    pub(crate) fn upcoming_tokens(&self) -> UpcomingTokens<'_> {
+        let reach = self.active_reach();
+        UpcomingTokens::new(&self.frames[reach..], self.at_letter)
+    }
+
+    /// Find the token offset (at brace depth 0) where `delimiter` next occurs
+    /// before EOF or a collecting frame without consuming input.
+    pub(crate) fn find_delimited_match(&self, delimiter: &[TexToken]) -> Option<usize> {
+        if delimiter.is_empty() {
+            return None;
+        }
+        let brace_free = !delimiter
+            .iter()
+            .any(|t| matches!(t, TexToken::BeginGroup | TexToken::EndGroup));
+
+        if delimiter.len() == 1 {
+            let target = &delimiter[0];
+            let mut depth = 0usize;
+            for (pos, tok) in self.upcoming_tokens().enumerate() {
+                if depth == 0 && tok.as_ref() == target {
+                    return Some(pos);
+                }
+                match tok.as_ref() {
+                    TexToken::BeginGroup => depth += 1,
+                    TexToken::EndGroup => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            return None;
+        }
+
+        let lps = kmp_prefix_table(delimiter);
+        if brace_free {
+            let mut depth = 0usize;
+            let mut matched = 0usize;
+            for (pos, tok) in self.upcoming_tokens().enumerate() {
+                let t = tok.as_ref();
+                if depth > 0 || matches!(t, TexToken::BeginGroup | TexToken::EndGroup) {
+                    matched = 0;
+                    match t {
+                        TexToken::BeginGroup => depth += 1,
+                        TexToken::EndGroup => depth = depth.saturating_sub(1),
+                        _ => {}
+                    }
+                    continue;
+                }
+                while matched > 0 && *t != delimiter[matched] {
+                    matched = lps[matched - 1];
+                }
+                if *t == delimiter[matched] {
+                    matched += 1;
+                    if matched == delimiter.len() {
+                        return Some(pos + 1 - delimiter.len());
+                    }
+                }
+            }
+            return None;
+        }
+
+        let mut net_braces = 0i64;
+        let mut min_brace = 0i64;
+        for tok in delimiter {
+            match tok {
+                TexToken::BeginGroup => net_braces += 1,
+                TexToken::EndGroup => {
+                    net_braces -= 1;
+                    if net_braces < min_brace {
+                        min_brace = net_braces;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut depth_ring = if min_brace < 0 {
+            vec![0usize; delimiter.len()]
+        } else {
+            Vec::new()
+        };
+        let mut depth = 0usize;
+        let mut matched = 0usize;
+        for (pos, tok) in self.upcoming_tokens().enumerate() {
+            let t = tok.as_ref();
+            if min_brace < 0 {
+                depth_ring[pos % delimiter.len()] = depth;
+            }
+            match t {
+                TexToken::BeginGroup => depth += 1,
+                TexToken::EndGroup => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            while matched > 0 && *t != delimiter[matched] {
+                matched = lps[matched - 1];
+            }
+            if *t == delimiter[matched] {
+                matched += 1;
+                if matched == delimiter.len() {
+                    let start = pos + 1 - delimiter.len();
+                    let at_depth_zero = if min_brace >= 0 {
+                        (depth as i64) == net_braces
+                    } else {
+                        depth_ring[start % delimiter.len()] == 0
+                    };
+                    if at_depth_zero {
+                        return Some(start);
+                    }
+                    matched = lps[matched - 1];
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether the currently open `{ ... }` (`end_char == None`) or
+    /// `[ ... ]` (`end_char == Some(c)`) starting at `depth` closes before EOF
+    /// or a collecting frame boundary.
+    pub(crate) fn has_closing_delimiter(&self, end_char: Option<char>, depth: usize) -> bool {
+        self.has_closing_delimiter_after(0, end_char, depth)
+    }
+
+    /// Same as [`InputStack::has_closing_delimiter`], starting `skip` tokens
+    /// ahead (used when checking complete trailing arguments before draining).
+    pub(crate) fn has_closing_delimiter_after(
+        &self,
+        skip: usize,
+        end_char: Option<char>,
+        mut depth: usize,
+    ) -> bool {
+        if let Some(c) = end_char {
+            if skip == 0 && depth == 0 {
+                return self.find_delimited_match(&[TexToken::Char(c)]).is_some();
+            }
+            if depth > 0 && !self.has_closing_delimiter_after(skip, None, depth) {
+                return false;
+            }
+            for token in self.upcoming_tokens().skip(skip) {
+                match token.as_ref() {
+                    TexToken::Char(ch) if *ch == c && depth == 0 => return true,
+                    TexToken::BeginGroup => depth += 1,
+                    TexToken::EndGroup => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            return false;
+        }
+
+        for token in self.upcoming_tokens().skip(skip) {
+            match token.as_ref() {
+                TexToken::EndGroup if depth == 1 => return true,
+                TexToken::BeginGroup => depth += 1,
+                TexToken::EndGroup => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Drain tokens through and including the matching closing delimiter into
+    /// `out` without executing them or allocating rollback logs at top level.
+    pub(crate) fn drain_to_closer(
+        &mut self,
+        end_char: Option<char>,
+        mut depth: usize,
+        out: &mut Vec<TexToken>,
+    ) {
+        let prev = self.suppress_log;
+        self.suppress_log = !self.pending();
+        for token in self.by_ref() {
+            let is_closer = match &token {
+                TexToken::EndGroup if depth == 1 && end_char.is_none() => true,
+                TexToken::Char(c) if Some(*c) == end_char && depth == 0 => true,
+                _ => false,
+            };
+            match &token {
+                TexToken::BeginGroup => depth += 1,
+                TexToken::EndGroup => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            out.push(token);
+            if is_closer {
+                break;
+            }
+        }
+        self.suppress_log = prev;
+    }
+
+    /// Drain `count` tokens directly into `out` without executing them or
+    /// allocating rollback logs at top level.
+    pub(crate) fn drain_raw_tokens(&mut self, count: usize, out: &mut Vec<TexToken>) {
+        let prev = self.suppress_log;
+        self.suppress_log = !self.pending();
+        for _ in 0..count {
+            let Some(token) = self.next() else {
+                break;
+            };
+            out.push(token);
+        }
+        self.suppress_log = prev;
     }
 
     /// Prepare the next token; `false` at the end of the input or of a
@@ -1051,8 +1544,14 @@ impl Iterator for InputStack {
         // A token other than a control sequence read first after the
         // checkpoint starts no expansion: it is not needed to undo one
         let first = self.log.is_empty() && self.live == 0;
-        if index < self.base && !(first && !matches!(token, TexToken::ControlSeq(_))) {
+        if !self.suppress_log
+            && index < self.base
+            && (!first || matches!(token, TexToken::ControlSeq(_)))
+        {
             self.log.push((token.clone(), place.clone()));
+        }
+        if self.refusing {
+            self.refused_remaining = self.refused_remaining.saturating_sub(1);
         }
         self.place = place;
         Some(token)
@@ -1065,29 +1564,6 @@ impl TokenSource for InputStack {
             return None;
         }
         self.frames.last()?.tokens.last()
-    }
-
-    fn unbounded(&self) -> bool {
-        !self.ran_off_end
-    }
-
-    /// The tokens given back were the last ones read: each goes back at its
-    /// place, and is no longer recorded.
-    fn give_back(&mut self, tokens: Vec<TexToken>) {
-        if tokens.len() > MAX_ARG_TOKENS {
-            self.ran_off_end = true;
-        }
-        let read = match &mut self.recorded {
-            Some(recorded) => recorded.split_off(recorded.len().saturating_sub(tokens.len())),
-            None => Vec::new(),
-        };
-        if let Some(kept) = &mut self.kept {
-            kept.truncate(kept.len().saturating_sub(tokens.len()));
-        }
-        // Tokens read before recording started go back at the last place
-        let mut places = vec![self.place.clone(); tokens.len() - read.len()];
-        places.extend(read);
-        self.push_leveled(tokens.into_iter().zip(places).collect());
     }
 
     /// In a definition, the token read last starts a frame.

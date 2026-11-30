@@ -7,6 +7,14 @@ use super::token::{TexToken, TokenList};
 /// This prevents runaway parsing when input contains unclosed braces.
 pub(crate) const MAX_ARG_TOKENS: usize = 10000;
 
+/// Outcome of reading tokens up to a delimiter or safety bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadLimit {
+    Closed,
+    Eof,
+    LimitExceeded { depth: usize },
+}
+
 /// A token stream with one token of lookahead.
 ///
 /// Implemented by `Peekable` iterators and by the expansion engine's input
@@ -15,21 +23,10 @@ pub(crate) trait TokenSource: Iterator<Item = TexToken> {
     /// Look at the next token without consuming it.
     fn peek_token(&mut self) -> Option<&TexToken>;
 
-    /// Whether an argument may be longer than [`MAX_ARG_TOKENS`]: the source
-    /// takes back what was read past them when the input ends before the
-    /// argument does (see [`TokenSource::give_back`]).
-    fn unbounded(&self) -> bool {
-        false
-    }
-
-    /// Take back `tokens`, read past the first [`MAX_ARG_TOKENS`] of an
-    /// argument that the input ended in; they are read again next.
-    fn give_back(&mut self, _tokens: Vec<TexToken>) {}
-
     /// Whether the token read last was not written right after the one
     /// before it (the expansion engine's input stack, while it reads a
     /// definition). A body read from such a source keeps that boundary
-    /// between a control sequence and an `@` (see [`read_bounded`]).
+    /// between a control sequence and an `@` (see [`read_until_in`]).
     fn boundary(&self) -> bool {
         false
     }
@@ -120,7 +117,7 @@ pub fn read_until_char<I>(iter: &mut I, end_char: char) -> TokenList
 where
     I: Iterator<Item = TexToken>,
 {
-    TokenList::from_vec(read_until(iter, Some(end_char), MAX_ARG_TOKENS, |_| false).0)
+    TokenList::from_vec(read_until(iter, Some(end_char), MAX_ARG_TOKENS, |_| false))
 }
 
 /// Read tokens inside a balanced group { ... }
@@ -131,59 +128,56 @@ pub fn read_balanced_group<I>(iter: &mut I) -> TokenList
 where
     I: Iterator<Item = TexToken>,
 {
-    TokenList::from_vec(read_until(iter, None, MAX_ARG_TOKENS, |_| false).0)
+    TokenList::from_vec(read_until(iter, None, MAX_ARG_TOKENS, |_| false))
 }
 
-/// [`read_until_char`] for any [`TokenSource`] (see [`read_bounded`]).
-pub(crate) fn read_until_char_in<S: TokenSource>(iter: &mut S, end_char: char) -> TokenList {
-    read_bounded(iter, Some(end_char))
+/// [`read_until_char`] for any [`TokenSource`], also reporting whether
+/// `end_char`, EOF, or [`MAX_ARG_TOKENS`] stopped the read.
+pub(crate) fn read_until_char_checked<S: TokenSource>(
+    iter: &mut S,
+    end_char: char,
+) -> (TokenList, ReadLimit) {
+    let (tokens, status) = read_until_in(iter, Some(end_char), MAX_ARG_TOKENS);
+    (TokenList::from_vec(tokens), status)
 }
 
-/// [`read_balanced_group`] for any [`TokenSource`] (see [`read_bounded`]).
-pub(crate) fn read_balanced_group_in<S: TokenSource>(iter: &mut S) -> TokenList {
-    read_bounded(iter, None)
-}
-
-/// Read up to `end_char`, or to the end of the group, from a source. An
-/// unbounded source has no limit on the length of what is read; if its input
-/// ends first, everything after the first `MAX_ARG_TOKENS` tokens is given
-/// back, which leaves the source as the limited readers would. Where the
-/// source reports a [`TokenSource::boundary`] between a control sequence and
-/// an `@`, a [`BOUNDARY`] is kept.
-fn read_bounded<S: TokenSource>(iter: &mut S, end_char: Option<char>) -> TokenList {
-    if !iter.unbounded() {
-        return TokenList::from_vec(read_until(iter, end_char, MAX_ARG_TOKENS, S::boundary).0);
-    }
-    let (mut tokens, found) = read_until(iter, end_char, usize::MAX, S::boundary);
-    if !found && tokens.len() > MAX_ARG_TOKENS {
-        let mut rest = tokens.split_off(MAX_ARG_TOKENS);
-        rest.retain(|t| *t != BOUNDARY);
-        iter.give_back(rest);
-    }
-    TokenList::from_vec(tokens)
+/// [`read_balanced_group`] for any [`TokenSource`], also reporting whether
+/// `}`, EOF, or [`MAX_ARG_TOKENS`] stopped the read.
+pub(crate) fn read_balanced_group_checked<S: TokenSource>(iter: &mut S) -> (TokenList, ReadLimit) {
+    let (tokens, status) = read_until_in(iter, None, MAX_ARG_TOKENS);
+    (TokenList::from_vec(tokens), status)
 }
 
 /// Read tokens up to `end_char` at brace depth 0, or with `None` up to the
 /// brace that closes the group already open, neither included; at most
-/// `limit` of them. Also tells whether the end was found. A [`BOUNDARY`] is
-/// put between a control sequence and an `@` that `boundary` separates.
+/// `limit` content tokens before the closing delimiter. A [`BOUNDARY`] is put
+/// between a control sequence and an `@` that `boundary` separates.
 fn read_until<I>(
     iter: &mut I,
     end_char: Option<char>,
     limit: usize,
     boundary: impl Fn(&I) -> bool,
-) -> (Vec<TexToken>, bool)
+) -> Vec<TexToken>
 where
     I: Iterator<Item = TexToken>,
 {
     let mut result = Vec::new();
     let mut depth = usize::from(end_char.is_none());
+    let mut count = 0;
 
     while let Some(token) = iter.next() {
-        if result.len() >= limit {
-            // Safety limit reached - return what we have
+        let is_closer = match &token {
+            TexToken::EndGroup if depth == 1 && end_char.is_none() => true,
+            TexToken::Char(c) if Some(*c) == end_char && depth == 0 => true,
+            _ => false,
+        };
+        if is_closer {
+            return result;
+        }
+        if count >= limit {
             break;
         }
+        count += 1;
         if token == TexToken::Char('@')
             && matches!(result.last(), Some(TexToken::ControlSeq(_)))
             && boundary(iter)
@@ -192,15 +186,58 @@ where
         }
         match &token {
             TexToken::BeginGroup => depth += 1,
-            TexToken::EndGroup if depth == 1 && end_char.is_none() => return (result, true),
             TexToken::EndGroup => depth = depth.saturating_sub(1),
-            TexToken::Char(c) if Some(*c) == end_char && depth == 0 => return (result, true),
             _ => {}
         }
         result.push(token);
     }
 
-    (result, false)
+    result
+}
+
+/// Read tokens like [`read_until`], using lookahead from a [`TokenSource`] so
+/// stopping at `limit` leaves the `(limit + 1)`-th token unread and reports
+/// whether the closing delimiter was reached.
+fn read_until_in<S: TokenSource>(
+    iter: &mut S,
+    end_char: Option<char>,
+    limit: usize,
+) -> (Vec<TexToken>, ReadLimit) {
+    let mut result = Vec::new();
+    let mut depth = usize::from(end_char.is_none());
+    let mut count = 0;
+
+    while let Some(next) = iter.peek_token() {
+        let is_closer = match next {
+            TexToken::EndGroup if depth == 1 && end_char.is_none() => true,
+            TexToken::Char(c) if Some(*c) == end_char && depth == 0 => true,
+            _ => false,
+        };
+        if is_closer {
+            iter.next();
+            return (result, ReadLimit::Closed);
+        }
+        if count >= limit {
+            return (result, ReadLimit::LimitExceeded { depth });
+        }
+        // SAFETY: peek_token() returned Some above
+        let token = iter.next().expect("peek succeeded");
+        count += 1;
+        if token == TexToken::Char('@')
+            && matches!(result.last(), Some(TexToken::ControlSeq(_)))
+            && iter.boundary()
+        {
+            result.push(BOUNDARY);
+        }
+        match &token {
+            TexToken::BeginGroup => depth += 1,
+            TexToken::EndGroup => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        result.push(token);
+    }
+
+    (result, ReadLimit::Eof)
 }
 
 /// Read a single macro argument (braced group or single token)
@@ -218,7 +255,7 @@ pub(crate) fn read_argument_in<S: TokenSource>(iter: &mut S) -> TokenList {
     match iter.peek_token() {
         Some(TexToken::BeginGroup) => {
             iter.next();
-            read_balanced_group_in(iter)
+            read_balanced_group_checked(iter).0
         }
         Some(_) => {
             // SAFETY: peek() returned Some, so next() is guaranteed to return Some
