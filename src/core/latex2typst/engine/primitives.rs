@@ -6,7 +6,7 @@
 //! - `\let`
 
 use super::token::{TexToken, TokenList};
-use super::utils;
+use super::utils::{self, TokenSource};
 
 /// A single part of a macro parameter pattern.
 #[derive(Debug, Clone, PartialEq)]
@@ -116,6 +116,48 @@ pub enum DefinitionKind {
     },
 }
 
+/// Failure while reading a macro or environment definition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DefinitionError {
+    Malformed,
+    RunawayArgument {
+        end_char: Option<char>,
+        depth: usize,
+        remaining_optional: usize,
+        remaining_groups: usize,
+    },
+}
+
+fn check_limit(
+    (tokens, status): (TokenList, utils::ReadLimit),
+    end_char: Option<char>,
+    remaining_optional: usize,
+    remaining_groups: usize,
+) -> Result<TokenList, DefinitionError> {
+    if let utils::ReadLimit::LimitExceeded { depth } = status {
+        Err(DefinitionError::RunawayArgument {
+            end_char,
+            depth,
+            remaining_optional,
+            remaining_groups,
+        })
+    } else {
+        Ok(tokens)
+    }
+}
+
+fn parse_optional_arg_count(tokens: &TokenList) -> u8 {
+    let mut digits = String::new();
+    for tok in tokens.as_slice() {
+        match tok {
+            TexToken::Space | TexToken::Comment(_) if digits.is_empty() => {}
+            TexToken::Char(c) if c.is_ascii_digit() => digits.push(*c),
+            _ => break,
+        }
+    }
+    digits.parse().unwrap_or_default()
+}
+
 /// Check if a control sequence name is a definition command
 pub fn is_definition_command(name: &str) -> bool {
     matches!(
@@ -160,6 +202,91 @@ pub fn parse_definition(
     }
 }
 
+/// Read a definition directly from a token stream, consuming only the tokens
+/// that belong to it (name, parameter text and body) and leaving the rest of
+/// the stream untouched.
+pub(crate) fn read_definition<S: TokenSource>(
+    cmd_name: &str,
+    iter: &mut S,
+) -> Result<DefinitionKind, DefinitionError> {
+    match cmd_name {
+        "newcommand" | "renewcommand" | "providecommand" | "DeclareRobustCommand" => {
+            read_newcommand_style(cmd_name, iter)
+        }
+        "NewDocumentCommand" | "RenewDocumentCommand" => read_xparse_style(cmd_name, iter),
+        "DeclareMathOperator" => read_declare_math_operator(iter),
+        "newenvironment" | "renewenvironment" => read_newenvironment(cmd_name, iter),
+        "def" | "gdef" => read_def(iter, false),
+        "edef" | "xdef" => read_def(iter, true),
+        "let" => read_let(iter),
+        "newif" => read_newif(iter),
+        _ => Err(DefinitionError::Malformed),
+    }
+}
+
+/// Run a stream reader over a token list, returning the definition and the
+/// tokens it did not consume (or just those tokens if it failed).
+fn parse_from_list<F>(tokens: TokenList, read: F) -> Result<(DefinitionKind, TokenList), TokenList>
+where
+    F: FnOnce(
+        &mut std::iter::Peekable<std::vec::IntoIter<TexToken>>,
+    ) -> Result<DefinitionKind, DefinitionError>,
+{
+    let mut iter = tokens.into_inner().into_iter().peekable();
+    let def = read(&mut iter);
+    let rest = TokenList::from_vec(iter.collect());
+    match def {
+        Ok(def) => Ok((def, rest)),
+        Err(_) => Err(rest),
+    }
+}
+
+/// Parse \newcommand, \renewcommand, \providecommand
+fn parse_newcommand_style(
+    cmd_name: &str,
+    tokens: TokenList,
+) -> Result<(DefinitionKind, TokenList), TokenList> {
+    parse_from_list(tokens, |iter| read_newcommand_style(cmd_name, iter))
+}
+
+/// Parse xparse-style commands (simplified)
+fn parse_xparse_style(
+    cmd_name: &str,
+    tokens: TokenList,
+) -> Result<(DefinitionKind, TokenList), TokenList> {
+    parse_from_list(tokens, |iter| read_xparse_style(cmd_name, iter))
+}
+
+/// Parse \def\name#1#2{body} or \edef\name#1#2{body}
+fn parse_def(tokens: TokenList, is_edef: bool) -> Result<(DefinitionKind, TokenList), TokenList> {
+    parse_from_list(tokens, |iter| read_def(iter, is_edef))
+}
+
+/// Parse \let\name=\target or \let\name\target
+fn parse_let(tokens: TokenList) -> Result<(DefinitionKind, TokenList), TokenList> {
+    parse_from_list(tokens, read_let)
+}
+
+/// Parse \newif\iffoo
+fn parse_newif(tokens: TokenList) -> Result<(DefinitionKind, TokenList), TokenList> {
+    parse_from_list(tokens, read_newif)
+}
+
+/// Parse \DeclareMathOperator{\name}{text}
+fn parse_declare_math_operator(
+    tokens: TokenList,
+) -> Result<(DefinitionKind, TokenList), TokenList> {
+    parse_from_list(tokens, read_declare_math_operator)
+}
+
+/// Parse \newenvironment{name}[n][default]{begin}{end}
+fn parse_newenvironment(
+    cmd_name: &str,
+    tokens: TokenList,
+) -> Result<(DefinitionKind, TokenList), TokenList> {
+    parse_from_list(tokens, |iter| read_newenvironment(cmd_name, iter))
+}
+
 /// Parse definitions from a token list and return remaining tokens
 pub fn parse_definitions(tokens: TokenList) -> (Vec<DefinitionKind>, TokenList) {
     let mut definitions = Vec::new();
@@ -192,34 +319,32 @@ pub fn parse_definitions(tokens: TokenList) -> (Vec<DefinitionKind>, TokenList) 
     (definitions, TokenList::from_vec(result))
 }
 
-/// Parse \newcommand, \renewcommand, \providecommand
-fn parse_newcommand_style(
+/// Read \newcommand, \renewcommand, \providecommand from a token stream
+fn read_newcommand_style<S: TokenSource>(
     cmd_name: &str,
-    tokens: TokenList,
-) -> Result<(DefinitionKind, TokenList), TokenList> {
-    let mut iter = tokens.into_inner().into_iter().peekable();
-
+    iter: &mut S,
+) -> Result<DefinitionKind, DefinitionError> {
     // Skip spaces
-    utils::skip_spaces(&mut iter);
+    utils::skip_spaces_in(iter);
 
     // Check for star variant (ignored for now)
-    if matches!(iter.peek(), Some(TexToken::Char('*'))) {
+    if matches!(iter.peek_token(), Some(TexToken::Char('*'))) {
         iter.next();
-        utils::skip_spaces(&mut iter);
+        utils::skip_spaces_in(iter);
     }
 
     // Parse command name: either {\cmd} or \cmd
-    let macro_name = match iter.peek() {
+    let macro_name = match iter.peek_token() {
         Some(TexToken::BeginGroup) => {
             iter.next();
-            let name = match utils::read_control_seq_name(&mut iter) {
+            let name = match utils::read_control_seq_name_in(iter) {
                 Ok(n) => n,
-                Err(_) => return Err(TokenList::from_vec(iter.collect())),
+                Err(_) => return Err(DefinitionError::Malformed),
             };
             // Consume closing brace
             match iter.next() {
                 Some(TexToken::EndGroup) => {}
-                _ => return Err(TokenList::from_vec(iter.collect())),
+                _ => return Err(DefinitionError::Malformed),
             }
             name
         }
@@ -227,44 +352,47 @@ fn parse_newcommand_style(
             if let Some(TexToken::ControlSeq(name)) = iter.next() {
                 name
             } else {
-                return Err(TokenList::from_vec(iter.collect()));
+                return Err(DefinitionError::Malformed);
             }
         }
-        _ => return Err(TokenList::from_vec(iter.collect())),
+        _ => return Err(DefinitionError::Malformed),
     };
 
-    utils::skip_spaces(&mut iter);
+    utils::skip_spaces_in(iter);
 
     // Parse optional argument count [n]
-    let num_args = if matches!(iter.peek(), Some(TexToken::Char('['))) {
+    let num_args = if matches!(iter.peek_token(), Some(TexToken::Char('['))) {
         iter.next();
-        let num = utils::read_number(&mut iter).unwrap_or_default();
-        // Consume closing bracket
-        utils::skip_until_char(&mut iter, ']');
-        num
+        // Consume up to closing bracket first (bounded) before extracting digits
+        let count_tokens = check_limit(utils::read_until_char_checked(iter, ']'), Some(']'), 1, 1)?;
+        parse_optional_arg_count(&count_tokens)
     } else {
         0
     };
 
-    utils::skip_spaces(&mut iter);
+    utils::skip_spaces_in(iter);
 
     // Parse optional default value [default]
-    let default = if matches!(iter.peek(), Some(TexToken::Char('['))) {
+    let default = if matches!(iter.peek_token(), Some(TexToken::Char('['))) {
         iter.next();
-        let def_tokens = utils::read_until_char(&mut iter, ']');
-        Some(def_tokens)
+        Some(check_limit(
+            utils::read_until_char_checked(iter, ']'),
+            Some(']'),
+            0,
+            1,
+        )?)
     } else {
         None
     };
 
-    utils::skip_spaces(&mut iter);
+    utils::skip_spaces_in(iter);
 
     // Parse body {body}
-    let body = if matches!(iter.peek(), Some(TexToken::BeginGroup)) {
+    let body = if matches!(iter.peek_token(), Some(TexToken::BeginGroup)) {
         iter.next();
-        utils::read_balanced_group(&mut iter)
+        check_limit(utils::read_balanced_group_checked(iter), None, 0, 0)?
     } else {
-        return Err(TokenList::from_vec(iter.collect()));
+        return Err(DefinitionError::Malformed);
     };
 
     let def = match cmd_name {
@@ -295,29 +423,27 @@ fn parse_newcommand_style(
         _ => unreachable!(),
     };
 
-    Ok((def, TokenList::from_vec(iter.collect())))
+    Ok(def)
 }
 
-/// Parse xparse-style commands (simplified)
-fn parse_xparse_style(
+/// Read xparse-style commands (simplified) from a token stream
+fn read_xparse_style<S: TokenSource>(
     cmd_name: &str,
-    tokens: TokenList,
-) -> Result<(DefinitionKind, TokenList), TokenList> {
-    let mut iter = tokens.into_inner().into_iter().peekable();
-
-    utils::skip_spaces(&mut iter);
+    iter: &mut S,
+) -> Result<DefinitionKind, DefinitionError> {
+    utils::skip_spaces_in(iter);
 
     // Parse command name
-    let macro_name = match iter.peek() {
+    let macro_name = match iter.peek_token() {
         Some(TexToken::BeginGroup) => {
             iter.next();
-            let name = match utils::read_control_seq_name(&mut iter) {
+            let name = match utils::read_control_seq_name_in(iter) {
                 Ok(n) => n,
-                Err(_) => return Err(TokenList::from_vec(iter.collect())),
+                Err(_) => return Err(DefinitionError::Malformed),
             };
             match iter.next() {
                 Some(TexToken::EndGroup) => {}
-                _ => return Err(TokenList::from_vec(iter.collect())),
+                _ => return Err(DefinitionError::Malformed),
             }
             name
         }
@@ -325,31 +451,31 @@ fn parse_xparse_style(
             if let Some(TexToken::ControlSeq(name)) = iter.next() {
                 name
             } else {
-                return Err(TokenList::from_vec(iter.collect()));
+                return Err(DefinitionError::Malformed);
             }
         }
-        _ => return Err(TokenList::from_vec(iter.collect())),
+        _ => return Err(DefinitionError::Malformed),
     };
 
-    utils::skip_spaces(&mut iter);
+    utils::skip_spaces_in(iter);
 
     // Parse argument specification {mmm} - count 'm' for mandatory args
-    let num_args = if matches!(iter.peek(), Some(TexToken::BeginGroup)) {
+    let num_args = if matches!(iter.peek_token(), Some(TexToken::BeginGroup)) {
         iter.next();
-        let spec = utils::read_balanced_group(&mut iter);
+        let spec = check_limit(utils::read_balanced_group_checked(iter), None, 0, 1)?;
         count_mandatory_args(&spec)
     } else {
         0
     };
 
-    utils::skip_spaces(&mut iter);
+    utils::skip_spaces_in(iter);
 
     // Parse body
-    let body = if matches!(iter.peek(), Some(TexToken::BeginGroup)) {
+    let body = if matches!(iter.peek_token(), Some(TexToken::BeginGroup)) {
         iter.next();
-        utils::read_balanced_group(&mut iter)
+        check_limit(utils::read_balanced_group_checked(iter), None, 0, 0)?
     } else {
-        return Err(TokenList::from_vec(iter.collect()));
+        return Err(DefinitionError::Malformed);
     };
 
     let def = match cmd_name {
@@ -368,19 +494,20 @@ fn parse_xparse_style(
         _ => unreachable!(),
     };
 
-    Ok((def, TokenList::from_vec(iter.collect())))
+    Ok(def)
 }
 
-/// Parse \def\name#1#2{body} or \edef\name#1#2{body}
-fn parse_def(tokens: TokenList, is_edef: bool) -> Result<(DefinitionKind, TokenList), TokenList> {
-    let mut iter = tokens.into_inner().into_iter().peekable();
-
-    utils::skip_spaces(&mut iter);
+/// Read \def\name#1#2{body} or \edef\name#1#2{body} from a token stream
+fn read_def<S: TokenSource>(
+    iter: &mut S,
+    is_edef: bool,
+) -> Result<DefinitionKind, DefinitionError> {
+    utils::skip_spaces_in(iter);
 
     // Parse macro name
     let macro_name = match iter.next() {
         Some(TexToken::ControlSeq(name)) => name,
-        _ => return Err(TokenList::from_vec(iter.collect())),
+        _ => return Err(DefinitionError::Malformed),
     };
 
     // Parse parameter text until '{'
@@ -388,7 +515,7 @@ fn parse_def(tokens: TokenList, is_edef: bool) -> Result<(DefinitionKind, TokenL
     let mut parts: Vec<PatternPart> = Vec::new();
     let mut literal_acc: Vec<TexToken> = Vec::new();
 
-    while let Some(token) = iter.peek() {
+    while let Some(token) = iter.peek_token() {
         match token {
             TexToken::BeginGroup => break,
             TexToken::Param(n) => {
@@ -402,7 +529,7 @@ fn parse_def(tokens: TokenList, is_edef: bool) -> Result<(DefinitionKind, TokenL
             _ => {
                 // Accumulate as literal (including spaces - we keep them EXACTLY as defined)
                 // SAFETY: iter.next() is guaranteed to return Some because we're inside
-                // `while let Some(_) = iter.peek()` - the loop condition ensures the iterator
+                // `while let Some(_) = iter.peek_token()` - the loop condition ensures the iterator
                 // is non-empty when we reach this point.
                 literal_acc.push(
                     iter.next()
@@ -431,11 +558,11 @@ fn parse_def(tokens: TokenList, is_edef: bool) -> Result<(DefinitionKind, TokenL
     };
 
     // Parse body
-    let body = if matches!(iter.peek(), Some(TexToken::BeginGroup)) {
+    let body = if matches!(iter.peek_token(), Some(TexToken::BeginGroup)) {
         iter.next();
-        utils::read_balanced_group(&mut iter)
+        check_limit(utils::read_balanced_group_checked(iter), None, 0, 0)?
     } else {
-        return Err(TokenList::from_vec(iter.collect()));
+        return Err(DefinitionError::Malformed);
     };
 
     let def = if is_edef {
@@ -452,63 +579,56 @@ fn parse_def(tokens: TokenList, is_edef: bool) -> Result<(DefinitionKind, TokenL
         }
     };
 
-    Ok((def, TokenList::from_vec(iter.collect())))
+    Ok(def)
 }
 
-/// Parse \let\name=\target or \let\name\target
-fn parse_let(tokens: TokenList) -> Result<(DefinitionKind, TokenList), TokenList> {
-    let mut iter = tokens.into_inner().into_iter().peekable();
-
-    utils::skip_spaces(&mut iter);
+/// Read \let\name=\target or \let\name\target from a token stream
+fn read_let<S: TokenSource>(iter: &mut S) -> Result<DefinitionKind, DefinitionError> {
+    utils::skip_spaces_in(iter);
 
     // Parse the new name
     let new_name = match iter.next() {
         Some(TexToken::ControlSeq(name)) => name,
-        _ => return Err(TokenList::from_vec(iter.collect())),
+        _ => return Err(DefinitionError::Malformed),
     };
 
-    utils::skip_spaces(&mut iter);
+    utils::skip_spaces_in(iter);
 
     // Optional equals sign
-    if matches!(iter.peek(), Some(TexToken::Char('='))) {
+    if matches!(iter.peek_token(), Some(TexToken::Char('='))) {
         iter.next();
-        utils::skip_spaces(&mut iter);
+        utils::skip_spaces_in(iter);
     }
 
     // Parse the target
     let target = match iter.next() {
         Some(TexToken::ControlSeq(name)) => name,
-        _ => return Err(TokenList::from_vec(iter.collect())),
+        _ => return Err(DefinitionError::Malformed),
     };
 
-    Ok((
-        DefinitionKind::Let {
-            name: new_name,
-            target,
-        },
-        TokenList::from_vec(iter.collect()),
-    ))
+    Ok(DefinitionKind::Let {
+        name: new_name,
+        target,
+    })
 }
 
-/// Parse \newif\iffoo
+/// Read \newif\iffoo from a token stream
 /// Creates three macros:
 /// - \iffoo -> \iffalse (initial state)
 /// - \footrue -> \def\iffoo{\iftrue}
 /// - \foofalse -> \def\iffoo{\iffalse}
-fn parse_newif(tokens: TokenList) -> Result<(DefinitionKind, TokenList), TokenList> {
-    let mut iter = tokens.into_inner().into_iter().peekable();
-
-    utils::skip_spaces(&mut iter);
+fn read_newif<S: TokenSource>(iter: &mut S) -> Result<DefinitionKind, DefinitionError> {
+    utils::skip_spaces_in(iter);
 
     // Parse \iffoo - the name must start with "if"
     let full_name = match iter.next() {
         Some(TexToken::ControlSeq(name)) => name,
-        _ => return Err(TokenList::from_vec(iter.collect())),
+        _ => return Err(DefinitionError::Malformed),
     };
 
     // Validate that name starts with "if"
     if !full_name.starts_with("if") {
-        return Err(TokenList::from_vec(iter.collect()));
+        return Err(DefinitionError::Malformed);
     }
 
     // Extract base name (e.g., "foo" from "iffoo")
@@ -517,40 +637,35 @@ fn parse_newif(tokens: TokenList) -> Result<(DefinitionKind, TokenList), TokenLi
         .unwrap_or(&full_name)
         .to_string();
 
-    Ok((
-        DefinitionKind::NewIf { base_name },
-        TokenList::from_vec(iter.collect()),
-    ))
+    Ok(DefinitionKind::NewIf { base_name })
 }
 
-/// Parse \DeclareMathOperator{\name}{text}
-fn parse_declare_math_operator(
-    tokens: TokenList,
-) -> Result<(DefinitionKind, TokenList), TokenList> {
-    let mut iter = tokens.into_inner().into_iter().peekable();
-
-    utils::skip_spaces(&mut iter);
+/// Read \DeclareMathOperator{\name}{text} from a token stream
+fn read_declare_math_operator<S: TokenSource>(
+    iter: &mut S,
+) -> Result<DefinitionKind, DefinitionError> {
+    utils::skip_spaces_in(iter);
 
     // Check for star variant
-    let is_starred = if matches!(iter.peek(), Some(TexToken::Char('*'))) {
+    let is_starred = if matches!(iter.peek_token(), Some(TexToken::Char('*'))) {
         iter.next();
-        utils::skip_spaces(&mut iter);
+        utils::skip_spaces_in(iter);
         true
     } else {
         false
     };
 
     // Parse command name: {\cmd} or \cmd
-    let macro_name = match iter.peek() {
+    let macro_name = match iter.peek_token() {
         Some(TexToken::BeginGroup) => {
             iter.next();
-            let name = match utils::read_control_seq_name(&mut iter) {
+            let name = match utils::read_control_seq_name_in(iter) {
                 Ok(n) => n,
-                Err(_) => return Err(TokenList::from_vec(iter.collect())),
+                Err(_) => return Err(DefinitionError::Malformed),
             };
             match iter.next() {
                 Some(TexToken::EndGroup) => {}
-                _ => return Err(TokenList::from_vec(iter.collect())),
+                _ => return Err(DefinitionError::Malformed),
             }
             name
         }
@@ -558,51 +673,46 @@ fn parse_declare_math_operator(
             if let Some(TexToken::ControlSeq(name)) = iter.next() {
                 name
             } else {
-                return Err(TokenList::from_vec(iter.collect()));
+                return Err(DefinitionError::Malformed);
             }
         }
-        _ => return Err(TokenList::from_vec(iter.collect())),
+        _ => return Err(DefinitionError::Malformed),
     };
 
-    utils::skip_spaces(&mut iter);
+    utils::skip_spaces_in(iter);
 
     // Parse body {text}
-    let body = if matches!(iter.peek(), Some(TexToken::BeginGroup)) {
+    let body = if matches!(iter.peek_token(), Some(TexToken::BeginGroup)) {
         iter.next();
-        utils::read_balanced_group(&mut iter)
+        check_limit(utils::read_balanced_group_checked(iter), None, 0, 0)?
     } else {
-        return Err(TokenList::from_vec(iter.collect()));
+        return Err(DefinitionError::Malformed);
     };
 
-    Ok((
-        DefinitionKind::DeclareMathOperator {
-            name: macro_name,
-            body,
-            is_starred,
-        },
-        TokenList::from_vec(iter.collect()),
-    ))
+    Ok(DefinitionKind::DeclareMathOperator {
+        name: macro_name,
+        body,
+        is_starred,
+    })
 }
 
-/// Parse \newenvironment{name}[n][default]{begin}{end}
-fn parse_newenvironment(
+/// Read \newenvironment{name}[n][default]{begin}{end} from a token stream
+fn read_newenvironment<S: TokenSource>(
     cmd_name: &str,
-    tokens: TokenList,
-) -> Result<(DefinitionKind, TokenList), TokenList> {
-    let mut iter = tokens.into_inner().into_iter().peekable();
-
-    utils::skip_spaces(&mut iter);
+    iter: &mut S,
+) -> Result<DefinitionKind, DefinitionError> {
+    utils::skip_spaces_in(iter);
 
     // Check for star variant (ignored)
-    if matches!(iter.peek(), Some(TexToken::Char('*'))) {
+    if matches!(iter.peek_token(), Some(TexToken::Char('*'))) {
         iter.next();
-        utils::skip_spaces(&mut iter);
+        utils::skip_spaces_in(iter);
     }
 
     // Parse environment name: {envname}
-    let env_name = if matches!(iter.peek(), Some(TexToken::BeginGroup)) {
+    let env_name = if matches!(iter.peek_token(), Some(TexToken::BeginGroup)) {
         iter.next();
-        let name_tokens = utils::read_balanced_group(&mut iter);
+        let name_tokens = check_limit(utils::read_balanced_group_checked(iter), None, 2, 2)?;
         // Extract name from tokens (should be plain text)
         name_tokens
             .as_slice()
@@ -613,54 +723,57 @@ fn parse_newenvironment(
             })
             .collect::<String>()
     } else {
-        return Err(TokenList::from_vec(iter.collect()));
+        return Err(DefinitionError::Malformed);
     };
 
     if env_name.is_empty() {
-        return Err(TokenList::from_vec(iter.collect()));
+        return Err(DefinitionError::Malformed);
     }
 
-    utils::skip_spaces(&mut iter);
+    utils::skip_spaces_in(iter);
 
     // Parse optional argument count [n]
-    let num_args = if matches!(iter.peek(), Some(TexToken::Char('['))) {
+    let num_args = if matches!(iter.peek_token(), Some(TexToken::Char('['))) {
         iter.next();
-        let num = utils::read_number(&mut iter).unwrap_or_default();
-        utils::skip_until_char(&mut iter, ']');
-        num
+        let count_tokens = check_limit(utils::read_until_char_checked(iter, ']'), Some(']'), 1, 2)?;
+        parse_optional_arg_count(&count_tokens)
     } else {
         0
     };
 
-    utils::skip_spaces(&mut iter);
+    utils::skip_spaces_in(iter);
 
     // Parse optional default value [default]
-    let default = if matches!(iter.peek(), Some(TexToken::Char('['))) {
+    let default = if matches!(iter.peek_token(), Some(TexToken::Char('['))) {
         iter.next();
-        let def_tokens = utils::read_until_char(&mut iter, ']');
-        Some(def_tokens)
+        Some(check_limit(
+            utils::read_until_char_checked(iter, ']'),
+            Some(']'),
+            0,
+            2,
+        )?)
     } else {
         None
     };
 
-    utils::skip_spaces(&mut iter);
+    utils::skip_spaces_in(iter);
 
     // Parse begin body {begin}
-    let begin_body = if matches!(iter.peek(), Some(TexToken::BeginGroup)) {
+    let begin_body = if matches!(iter.peek_token(), Some(TexToken::BeginGroup)) {
         iter.next();
-        utils::read_balanced_group(&mut iter)
+        check_limit(utils::read_balanced_group_checked(iter), None, 0, 1)?
     } else {
-        return Err(TokenList::from_vec(iter.collect()));
+        return Err(DefinitionError::Malformed);
     };
 
-    utils::skip_spaces(&mut iter);
+    utils::skip_spaces_in(iter);
 
     // Parse end body {end}
-    let end_body = if matches!(iter.peek(), Some(TexToken::BeginGroup)) {
+    let end_body = if matches!(iter.peek_token(), Some(TexToken::BeginGroup)) {
         iter.next();
-        utils::read_balanced_group(&mut iter)
+        check_limit(utils::read_balanced_group_checked(iter), None, 0, 0)?
     } else {
-        return Err(TokenList::from_vec(iter.collect()));
+        return Err(DefinitionError::Malformed);
     };
 
     let def = match cmd_name {
@@ -681,7 +794,7 @@ fn parse_newenvironment(
         _ => unreachable!(),
     };
 
-    Ok((def, TokenList::from_vec(iter.collect())))
+    Ok(def)
 }
 
 // Helper functions removed - using utils module
