@@ -336,6 +336,29 @@ fn text_accents_on_dotless_letters_and_commands() {
 }
 
 #[test]
+fn texttt_resolves_latex_escapes() {
+    let out = latex_document_to_typst(concat!(
+        r"\begin{document}",
+        r"Run \texttt{my\_script.py} at \texttt{50\%} from \texttt{C:\textbackslash{}tmp\textbackslash{}\_x} and \texttt{\^{}a} and \texttt{\^b}.",
+        r"\begin{figure}\caption{\texttt{my\_script.py} \texttt{C:\textbackslash{}tmp}}\end{figure}",
+        r"\end{document}",
+    ));
+    assert!(
+        out.contains("Run `my_script.py` at `50%` from `C:\\tmp\\_x` and `^a` and `^b`."),
+        "{out}"
+    );
+    assert!(out.contains("caption: [`my_script.py` `C:\\tmp`]"), "{out}");
+}
+
+#[test]
+fn texttt_drops_space_after_command_words() {
+    let out = latex_document_to_typst(
+        "\\begin{document}\\texttt{\\textbackslash n} and \\texttt{\\textbackslash{} n} and \\texttt{\\~{}/.bashrc}.\\end{document}",
+    );
+    assert!(out.contains("`\\n` and `\\ n` and `~/.bashrc`."), "{out}");
+}
+
+#[test]
 fn tikz_node_labels_translate_latex_and_math_in_standalone_and_document_modes() {
     let tikz = concat!(
         r"\begin{tikzpicture}",
