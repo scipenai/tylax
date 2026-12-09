@@ -2480,32 +2480,32 @@ pub fn convert_command(conv: &mut LatexConverter, elem: SyntaxElement, output: &
         // Accents in text mode
         "`" => {
             // grave accent
-            let content = conv.get_required_arg(&cmd, 0).unwrap_or_default();
+            let content = text_accent_base(conv, &cmd);
             output.push_str(&apply_text_accent(&content, '`'));
         }
         "'" => {
             // acute accent
-            let content = conv.get_required_arg(&cmd, 0).unwrap_or_default();
+            let content = text_accent_base(conv, &cmd);
             output.push_str(&apply_text_accent(&content, '\''));
         }
         "^" => {
             // circumflex
-            let content = conv.get_required_arg(&cmd, 0).unwrap_or_default();
+            let content = text_accent_base(conv, &cmd);
             output.push_str(&apply_text_accent(&content, '^'));
         }
         "~" => {
             // tilde
-            let content = conv.get_required_arg(&cmd, 0).unwrap_or_default();
+            let content = text_accent_base(conv, &cmd);
             output.push_str(&apply_text_accent(&content, '~'));
         }
         "\"" => {
             // umlaut
-            let content = conv.get_required_arg(&cmd, 0).unwrap_or_default();
+            let content = text_accent_base(conv, &cmd);
             output.push_str(&apply_text_accent(&content, '"'));
         }
         "c" => {
             // cedilla
-            let content = conv.get_required_arg(&cmd, 0).unwrap_or_default();
+            let content = text_accent_base(conv, &cmd);
             output.push_str(&apply_cedilla(&content));
         }
 
@@ -3632,85 +3632,123 @@ fn typst_length(dim: &str) -> Option<String> {
     Some(format!("{rounded}{unit}"))
 }
 
-/// Apply a text accent to a character
-fn apply_text_accent(content: &str, accent: char) -> String {
-    let c = content.chars().next().unwrap_or(' ');
-    match accent {
-        '`' => match c {
-            'a' => "à".to_string(),
-            'e' => "è".to_string(),
-            'i' => "ì".to_string(),
-            'o' => "ò".to_string(),
-            'u' => "ù".to_string(),
-            'A' => "À".to_string(),
-            'E' => "È".to_string(),
-            'I' => "Ì".to_string(),
-            'O' => "Ò".to_string(),
-            'U' => "Ù".to_string(),
-            _ => content.to_string(),
-        },
-        '\'' => match c {
-            'a' => "á".to_string(),
-            'e' => "é".to_string(),
-            'i' => "í".to_string(),
-            'o' => "ó".to_string(),
-            'u' => "ú".to_string(),
-            'y' => "ý".to_string(),
-            'A' => "Á".to_string(),
-            'E' => "É".to_string(),
-            'I' => "Í".to_string(),
-            'O' => "Ó".to_string(),
-            'U' => "Ú".to_string(),
-            'Y' => "Ý".to_string(),
-            _ => content.to_string(),
-        },
-        '^' => match c {
-            'a' => "â".to_string(),
-            'e' => "ê".to_string(),
-            'i' => "î".to_string(),
-            'o' => "ô".to_string(),
-            'u' => "û".to_string(),
-            'A' => "Â".to_string(),
-            'E' => "Ê".to_string(),
-            'I' => "Î".to_string(),
-            'O' => "Ô".to_string(),
-            'U' => "Û".to_string(),
-            _ => content.to_string(),
-        },
-        '~' => match c {
-            'a' => "ã".to_string(),
-            'n' => "ñ".to_string(),
-            'o' => "õ".to_string(),
-            'A' => "Ã".to_string(),
-            'N' => "Ñ".to_string(),
-            'O' => "Õ".to_string(),
-            _ => content.to_string(),
-        },
-        '"' => match c {
-            'a' => "ä".to_string(),
-            'e' => "ë".to_string(),
-            'i' => "ï".to_string(),
-            'o' => "ö".to_string(),
-            'u' => "ü".to_string(),
-            'y' => "ÿ".to_string(),
-            'A' => "Ä".to_string(),
-            'E' => "Ë".to_string(),
-            'I' => "Ï".to_string(),
-            'O' => "Ö".to_string(),
-            'U' => "Ü".to_string(),
-            _ => content.to_string(),
-        },
-        _ => content.to_string(),
+/// The letter under a text accent: dotless `\i` and `\j` take the accent as `i`
+/// and `j`, and any other command is converted first (`\"{\o}` -> `ø`).
+fn text_accent_base(conv: &mut LatexConverter, cmd: &CmdItem) -> String {
+    let raw = conv.get_required_arg(cmd, 0).unwrap_or_default();
+    match raw.trim() {
+        "\\i" => "i".to_string(),
+        "\\j" => "j".to_string(),
+        r if r.starts_with('\\') => conv.convert_required_arg(cmd, 0).unwrap_or_default(),
+        _ => raw,
     }
 }
 
-/// Apply cedilla
+/// Apply a text accent to the leading character while preserving any suffix.
+fn apply_text_accent(content: &str, accent: char) -> String {
+    let mut chars = content.chars();
+    let Some(c) = chars.next() else {
+        return String::new();
+    };
+    let rest = chars.as_str();
+    let composed = match accent {
+        '`' => match c {
+            'a' => Some('à'),
+            'e' => Some('è'),
+            'i' => Some('ì'),
+            'o' => Some('ò'),
+            'u' => Some('ù'),
+            'A' => Some('À'),
+            'E' => Some('È'),
+            'I' => Some('Ì'),
+            'O' => Some('Ò'),
+            'U' => Some('Ù'),
+            _ => None,
+        },
+        '\'' => match c {
+            'a' => Some('á'),
+            'e' => Some('é'),
+            'i' => Some('í'),
+            'o' => Some('ó'),
+            'u' => Some('ú'),
+            'y' => Some('ý'),
+            'A' => Some('Á'),
+            'E' => Some('É'),
+            'I' => Some('Í'),
+            'O' => Some('Ó'),
+            'U' => Some('Ú'),
+            'Y' => Some('Ý'),
+            _ => None,
+        },
+        '^' => match c {
+            'a' => Some('â'),
+            'e' => Some('ê'),
+            'i' => Some('î'),
+            'o' => Some('ô'),
+            'u' => Some('û'),
+            'A' => Some('Â'),
+            'E' => Some('Ê'),
+            'I' => Some('Î'),
+            'O' => Some('Ô'),
+            'U' => Some('Û'),
+            _ => None,
+        },
+        '~' => match c {
+            'a' => Some('ã'),
+            'n' => Some('ñ'),
+            'o' => Some('õ'),
+            'A' => Some('Ã'),
+            'N' => Some('Ñ'),
+            'O' => Some('Õ'),
+            _ => None,
+        },
+        '"' => match c {
+            'a' => Some('ä'),
+            'e' => Some('ë'),
+            'i' => Some('ï'),
+            'o' => Some('ö'),
+            'u' => Some('ü'),
+            'y' => Some('ÿ'),
+            'A' => Some('Ä'),
+            'E' => Some('Ë'),
+            'I' => Some('Ï'),
+            'O' => Some('Ö'),
+            'U' => Some('Ü'),
+            _ => None,
+        },
+        _ => None,
+    };
+    match composed {
+        Some(ch) => {
+            let mut out = String::with_capacity(ch.len_utf8() + rest.len());
+            out.push(ch);
+            out.push_str(rest);
+            out
+        }
+        None => content.to_string(),
+    }
+}
+
+/// Apply cedilla to the leading character while preserving any suffix.
 fn apply_cedilla(content: &str) -> String {
-    let c = content.chars().next().unwrap_or(' ');
-    match c {
-        'c' => "ç".to_string(),
-        'C' => "Ç".to_string(),
-        _ => content.to_string(),
+    let mut chars = content.chars();
+    let Some(c) = chars.next() else {
+        return String::new();
+    };
+    let rest = chars.as_str();
+    let composed = match c {
+        'c' => Some('ç'),
+        'C' => Some('Ç'),
+        _ => None,
+    };
+    match composed {
+        Some(ch) => {
+            let mut out = String::with_capacity(ch.len_utf8() + rest.len());
+            out.push(ch);
+            out.push_str(rest);
+            out
+        }
+        None => content.to_string(),
     }
 }
 
