@@ -2,7 +2,8 @@
 //!
 //! This module contains pure utility functions that don't depend on converter state.
 
-use mitex_parser::syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
+use mitex_parser::syntax::{CmdItem, SyntaxElement, SyntaxKind, SyntaxNode};
+use rowan::ast::AstNode;
 
 // =============================================================================
 // Text Processing Utilities
@@ -251,13 +252,13 @@ pub fn extract_arg_content_with_braces(node: &SyntaxNode) -> String {
 /// Extract inner content of a curly/bracket node, skipping its braces
 pub fn extract_curly_inner_content(node: &SyntaxNode) -> String {
     let mut content = String::new();
+    let skip_braces = node.kind() != SyntaxKind::ItemBracket;
+    let skip_brackets = node.kind() == SyntaxKind::ItemBracket;
     for child in node.children_with_tokens() {
         match child.kind() {
-            // Skip the braces of this curly node
-            SyntaxKind::TokenLBrace
-            | SyntaxKind::TokenRBrace
-            | SyntaxKind::TokenLBracket
-            | SyntaxKind::TokenRBracket => continue,
+            // Skip only the delimiters belonging to this node kind so `[...]` inside `{...}` survives.
+            SyntaxKind::TokenLBrace | SyntaxKind::TokenRBrace if skip_braces => continue,
+            SyntaxKind::TokenLBracket | SyntaxKind::TokenRBracket if skip_brackets => continue,
             _ => {
                 if let SyntaxElement::Token(t) = child {
                     content.push_str(t.text());
@@ -265,6 +266,59 @@ pub fn extract_curly_inner_content(node: &SyntaxNode) -> String {
                     // For nested structures, preserve their braces
                     content.push_str(&extract_node_text_with_braces(&n));
                 }
+            }
+        }
+    }
+    content
+}
+
+fn unescape_texttt_command(cmd_text: &str) -> Option<&'static str> {
+    match cmd_text {
+        r"\{" => Some("{"),
+        r"\}" => Some("}"),
+        r"\_" => Some("_"),
+        r"\%" => Some("%"),
+        r"\#" => Some("#"),
+        r"\$" => Some("$"),
+        r"\&" => Some("&"),
+        r"\ " => Some(" "),
+        r"\textbackslash" => Some(r"\"),
+        r"\textasciitilde" => Some("~"),
+        r"\textasciicircum" => Some("^"),
+        _ => None,
+    }
+}
+
+/// Extract content for `\texttt{...}`: strip TeX grouping braces while keeping
+/// literal brackets `[...]` and unescaping `\{` / `\}` / etc.
+pub(crate) fn extract_texttt_content(node: &SyntaxNode) -> String {
+    let mut content = String::new();
+    for child in node.children_with_tokens() {
+        match child {
+            SyntaxElement::Token(t) => match t.kind() {
+                SyntaxKind::TokenLBrace | SyntaxKind::TokenRBrace => continue,
+                SyntaxKind::TokenCommandSym => {
+                    if let Some(unescaped) = unescape_texttt_command(t.text()) {
+                        content.push_str(unescaped);
+                    } else {
+                        content.push_str(t.text());
+                    }
+                }
+                _ => content.push_str(t.text()),
+            },
+            SyntaxElement::Node(n) => {
+                if n.kind() == SyntaxKind::ItemCmd {
+                    if let Some(cmd_name) = CmdItem::cast(n.clone())
+                        .and_then(|c| c.name_tok())
+                        .map(|t| t.text().to_string())
+                    {
+                        if let Some(unescaped) = unescape_texttt_command(&cmd_name) {
+                            content.push_str(unescaped);
+                            continue;
+                        }
+                    }
+                }
+                content.push_str(&extract_texttt_content(&n));
             }
         }
     }
@@ -501,18 +555,18 @@ pub fn convert_caption_text(text: &str) -> String {
             // Convert common text-mode commands
             match cmd.as_str() {
                 "textbf" | "bf" => {
-                    result.push('*');
-                    if let Some(content) = arg_content {
-                        result.push_str(&convert_caption_text(&content));
-                    }
-                    result.push('*');
+                    let inner = arg_content
+                        .as_deref()
+                        .map(convert_caption_text)
+                        .unwrap_or_default();
+                    super::context::emit_typst_strong(&inner, &mut result);
                 }
                 "textit" | "it" | "emph" => {
-                    result.push('_');
-                    if let Some(content) = arg_content {
-                        result.push_str(&convert_caption_text(&content));
-                    }
-                    result.push('_');
+                    let inner = arg_content
+                        .as_deref()
+                        .map(convert_caption_text)
+                        .unwrap_or_default();
+                    super::context::emit_typst_emph(&inner, &mut result);
                 }
                 "texttt" => {
                     result.push('`');

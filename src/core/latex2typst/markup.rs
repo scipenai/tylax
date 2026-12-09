@@ -438,6 +438,25 @@ pub fn emit_pending_reference_from_curly(
     output.push_str(&reference_to_typst(&reference));
 }
 
+fn push_typst_special_cmd_char(
+    conv: &mut LatexConverter,
+    cmd_name: &str,
+    output: &mut String,
+) -> bool {
+    if !matches!(cmd_name, "$" | "#" | "_" | "*" | "@") {
+        return false;
+    }
+    let keep_raw = (cmd_name == "*" && matches!(conv.state.mode, ConversionMode::Math))
+        || conv.in_prose_url(output);
+    if keep_raw {
+        output.push_str(cmd_name);
+    } else {
+        output.push('\\');
+        output.push_str(cmd_name);
+    }
+    true
+}
+
 /// Convert a command symbol (e.g., \alpha, \beta, or special chars like \$, \%)
 pub fn convert_command_sym(conv: &mut LatexConverter, elem: SyntaxElement, output: &mut String) {
     if let SyntaxElement::Token(t) = elem {
@@ -464,35 +483,12 @@ pub fn convert_command_sym(conv: &mut LatexConverter, elem: SyntaxElement, outpu
             return;
         }
 
-        // Handle special character escapes that need proper handling for Typst
+        if push_typst_special_cmd_char(conv, cmd_name, output) {
+            return;
+        }
+
+        // Handle remaining special character escapes that need proper handling for Typst
         match cmd_name {
-            // Characters that need escaping in Typst
-            "$" => {
-                output.push_str("\\$"); // $ starts math mode in Typst
-                return;
-            }
-            "#" => {
-                output.push_str("\\#"); // # starts code mode in Typst
-                return;
-            }
-            "_" => {
-                // Escaped in both modes: a bare `_` is a subscript in math and
-                // emphasis in text.
-                output.push_str("\\_");
-                return;
-            }
-            "*" => {
-                if matches!(conv.state.mode, ConversionMode::Math) {
-                    output.push('*');
-                } else {
-                    output.push_str("\\*"); // * causes emphasis in text
-                }
-                return;
-            }
-            "@" => {
-                output.push_str("\\@"); // @ is special in Typst
-                return;
-            }
             // Characters safe to output directly
             "%" => {
                 output.push('%');
@@ -926,7 +922,9 @@ pub fn convert_command(conv: &mut LatexConverter, elem: SyntaxElement, output: &
                 return;
             }
             let title = conv.convert_required_arg(&cmd, 0).unwrap_or_default();
-            let _ = write!(output, "\n_{}_\n", title);
+            output.push('\n');
+            super::context::emit_typst_emph(&title, output);
+            output.push('\n');
         }
 
         // Text in math. Plain text becomes a string, which is plain text in
@@ -972,14 +970,16 @@ pub fn convert_command(conv: &mut LatexConverter, elem: SyntaxElement, output: &
         }
         "textbf" | "bf" => {
             let content = conv.convert_required_arg(&cmd, 0).unwrap_or_default();
-            let _ = write!(output, "*{}*", content);
+            super::context::emit_typst_strong(&content, output);
         }
         "textit" | "it" | "emph" => {
             let content = conv.convert_required_arg(&cmd, 0).unwrap_or_default();
-            let _ = write!(output, "_{}_", content);
+            super::context::emit_typst_emph(&content, output);
         }
         "texttt" | "tt" => {
-            let content = conv.get_required_arg(&cmd, 0).unwrap_or_default();
+            let content = conv
+                .get_required_texttt_arg(&cmd, 0)
+                .unwrap_or_default();
             let _ = write!(output, "`{}`", content);
         }
         "underline" => {
@@ -1054,6 +1054,7 @@ pub fn convert_command(conv: &mut LatexConverter, elem: SyntaxElement, output: &
                     ReferenceType::Page => output.push_str(&reference_to_typst(&reference)),
                     _ => {
                         strip_trailing_ref_supplement(output);
+                        conv.prose_url.on_output_truncated(output, output.len());
                         output.push_str(&reference_to_typst(&reference));
                     }
                 }
@@ -2459,20 +2460,10 @@ pub fn convert_command(conv: &mut LatexConverter, elem: SyntaxElement, output: &
         "textasciicircum" => output.push('^'),
         "%" => output.push('%'),
         "&" => output.push('&'),
-        // Special characters that need escaping in Typst text mode
-        "$" => output.push_str("\\$"),
-        "#" => output.push_str("\\#"),
-        // Escaped in both modes: a bare `_` is a subscript in math and
-        // emphasis in text.
-        "_" => output.push_str("\\_"),
-        "*" => {
-            if matches!(conv.state.mode, ConversionMode::Math) {
-                output.push('*');
-            } else {
-                output.push_str("\\*");
-            }
+        // Special characters that need escaping in Typst text mode (preserved raw inside prose URLs)
+        "$" | "#" | "_" | "*" | "@" => {
+            push_typst_special_cmd_char(conv, base_name, output);
         }
-        "@" => output.push_str("\\@"),
         "{" | "}" => {
             if conv.is_unpaired_delimiter(&elem) {
                 output.push('\\');
@@ -3902,7 +3893,9 @@ pub(super) fn emit_starred_section(pending: PendingSection, title: &str, output:
             output.push_str("#v(2em)\n\n");
         }
         PendingSection::Subparagraph => {
-            let _ = write!(output, "\n_{}_\n", title);
+            output.push('\n');
+            super::context::emit_typst_emph(title, output);
+            output.push('\n');
         }
     }
 }
