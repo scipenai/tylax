@@ -1783,6 +1783,9 @@ fn content_node_to_text(node: &ContentNode) -> String {
         text.push_str(&description);
         return text;
     }
+    if let Some(double) = node.smart_quote_double() {
+        return if double { "\"" } else { "'" }.to_string();
+    }
     match node {
         ContentNode::Text(t) => t.clone(),
         ContentNode::Space => " ".to_string(),

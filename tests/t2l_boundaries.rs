@@ -1,7 +1,7 @@
 //! Table column validation regressions.
 use tylax::{
     typst_file_to_latex_with_diagnostics, typst_file_to_latex_with_options, typst_to_latex,
-    typst_to_latex_with_diagnostics, T2LOptions,
+    typst_to_latex_with_diagnostics, typst_to_latex_with_options, T2LOptions,
 };
 
 fn diagnostics(source: &str) -> tylax::core::typst2latex::ConversionResult {
@@ -556,6 +556,210 @@ fn column_guard_ignores_raw_text_and_shadowed_functions() {
         assert!(result.warnings.is_empty(), "{:?}", result.warnings);
         assert!(result.output.contains("kept"));
         assert!(!result.output.contains("supported limit"));
+    }
+}
+
+#[test]
+fn content_node_exhaustive_match_stays_source_compatible() {
+    fn tag(node: &tylax::ContentNode) -> &'static str {
+        use tylax::ContentNode;
+        match node {
+            ContentNode::Text(_) => "text",
+            ContentNode::Space => "space",
+            ContentNode::Linebreak => "linebreak",
+            ContentNode::Parbreak => "parbreak",
+            ContentNode::Strong(_) => "strong",
+            ContentNode::Emph(_) => "emph",
+            ContentNode::Raw { .. } => "raw",
+            ContentNode::Math { .. } => "math",
+            ContentNode::Heading { .. } => "heading",
+            ContentNode::ListItem(_) => "list_item",
+            ContentNode::EnumItem { .. } => "enum_item",
+            ContentNode::Element { .. } => "element",
+            ContentNode::Label(_) => "label",
+            ContentNode::Citation { .. } => "citation",
+            ContentNode::Reference { .. } => "reference",
+            ContentNode::LabelDef(_) => "label_def",
+            ContentNode::Bibliography { .. } => "bibliography",
+            ContentNode::FuncCall { .. } => "func_call",
+            ContentNode::RawSource(_) => "raw_source",
+            ContentNode::State { .. } => "state",
+            ContentNode::CounterDisplay { .. } => "counter_display",
+        }
+    }
+
+    assert_eq!(tag(&tylax::ContentNode::Space), "space");
+}
+
+#[test]
+fn smart_quotes_and_apostrophes_preserve_tex_quotes_in_all_modes() {
+    let cases = [
+        (
+            r#"The agent's line and "quoted" text."#,
+            r"The agent's line and ``quoted'' text.",
+        ),
+        (r#"He said:"quoted"."#, r"He said:``quoted''."),
+        ("He said:'quoted'.", "He said:`quoted'."),
+        (
+            r#"a;"b" a,"b" a."b" a="b""#,
+            r#"a;``b'' a,``b'' a.``b'' a=``b''"#,
+        ),
+        (
+            r#"*agent*'s and *said*:"quoted""#,
+            r"\textbf{agent}'s and \textbf{said}:``quoted''",
+        ),
+        (
+            r#"5" tall and "quoted" vs "5" is a number"#,
+            r"5'' tall and ``quoted'' vs ``5'' is a number",
+        ),
+        (r#""$f''(x)$""#, r"``$f''\left(x\right)$''"),
+        ("\"unclosed\n\n\"next para\"", "``unclosed\n\n``next para''"),
+        (
+            "don't, students', O'Brien, and 'single' quotes.",
+            "don't, students', O'Brien, and `single' quotes.",
+        ),
+        (
+            r#""'nested'" and '"reversed"' and "" empty."#,
+            "``{}`nested'{}'' and `{}``reversed''{}' and ``'' empty.",
+        ),
+        (
+            r#""quoted" and *"bold"* and ("grouped")"#,
+            r"``quoted'' and \textbf{``bold''} and (``grouped'')",
+        ),
+        (
+            r#"A *"inside* and "outside"."#,
+            r"A \textbf{``inside} and ``outside''.",
+        ),
+        (
+            r#"A "inside and "outside"."#,
+            r"A ``inside and ``outside''.",
+        ),
+        (r#"A "outer "inner" still""#, r"A ``outer ``inner'' still''"),
+        (
+            "A *'inside* and 'outside'.",
+            r"A \textbf{`inside} and `outside'.",
+        ),
+        (
+            r#"A *"inside*" and "outside"."#,
+            r"A \textbf{``inside}'' and ``outside''.",
+        ),
+        ("= \"Title\"", "``Title''}"),
+        (
+            r#"Escaped \' and \" plus ’ “ ”."#,
+            "Escaped ' and \" plus ’ “ ”.",
+        ),
+        (
+            "#let q = [The agent's \"quoted\" line.]\n#q",
+            "The agent's ``quoted'' line.",
+        ),
+    ];
+
+    for (input, expected) in cases {
+        let diag_out = typst_to_latex_with_diagnostics(input, &T2LOptions::default()).output;
+        assert!(
+            diag_out.contains(expected),
+            "eval output mismatch for `{input}`:\nexpected: {expected}\ngot: {diag_out}"
+        );
+    }
+
+    // Exercise direct AST (--no-eval) path without MiniEval preprocessing.
+    for &(input, expected) in &cases[..cases.len() - 1] {
+        let no_eval_out = typst_to_latex_with_options(input, &T2LOptions::default());
+        assert!(
+            no_eval_out.contains(expected),
+            "no-eval AST mismatch for `{input}`:\nexpected: {expected}\ngot: {no_eval_out}"
+        );
+    }
+}
+
+#[test]
+fn smart_quotes_scale_linearly_in_long_single_paragraph() {
+    let pair_count = 2000usize;
+    let source = std::iter::repeat_n(r#"He said:"quoted"."#, pair_count)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let expected = std::iter::repeat_n("He said:``quoted''.", pair_count)
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let eval_out = typst_to_latex_with_diagnostics(&source, &T2LOptions::default()).output;
+    let no_eval_out = typst_to_latex_with_options(&source, &T2LOptions::default());
+    assert!(eval_out.contains(&expected), "eval long-paragraph mismatch");
+    assert!(
+        no_eval_out.contains(&expected),
+        "no-eval long-paragraph mismatch"
+    );
+}
+
+#[test]
+fn smart_quote_state_does_not_leak_across_consecutive_conversions() {
+    let pairs = [
+        (r#"prefix "unclosed"#, r#"prefix He said:"quoted"."#),
+        (r#"prefix A *"inside*"#, r#"prefix "clean"."#),
+    ];
+
+    for (first, second) in pairs {
+        for _ in 0..8 {
+            let _ = typst_to_latex_with_options(first, &T2LOptions::default());
+            let ast_second = typst_to_latex_with_options(second, &T2LOptions::default());
+            let expected = if second.contains("He said:") {
+                r"prefix He said:``quoted''."
+            } else {
+                "prefix ``clean''."
+            };
+            assert!(
+                ast_second.contains(expected),
+                "no-eval state leaked from `{first}` into `{second}`:\n{ast_second}"
+            );
+
+            let _ = typst_to_latex_with_diagnostics(first, &T2LOptions::default());
+            let eval_second =
+                typst_to_latex_with_diagnostics(second, &T2LOptions::default()).output;
+            assert!(
+                eval_second.contains(expected),
+                "eval state leaked from `{first}` into `{second}`:\n{eval_second}"
+            );
+
+            let _ = typst_to_latex(first);
+            let plain_second = typst_to_latex(second);
+            assert!(
+                plain_second.contains(expected),
+                "typst_to_latex state leaked from `{first}` into `{second}`:\n{plain_second}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn cli_preserves_smart_quotes_in_default_and_no_eval_modes() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let input = "The agent's line and \"quoted\" text.\nHe said:\"quoted\".\nA *\"inside* and \"outside\".\n";
+    for extra in [&[][..], &["--no-eval"][..]] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_t2l"));
+        cmd.args(["-d", "t2l"])
+            .args(extra)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().expect("spawn t2l");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(input.as_bytes())
+            .expect("write stdin");
+        let output = child.wait_with_output().expect("wait t2l");
+        assert!(output.status.success(), "extra={extra:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("The agent's line and ``quoted'' text.")
+                && stdout.contains("He said:``quoted''.")
+                && stdout.contains(r"A \textbf{``inside} and ``outside''."),
+            "extra={extra:?} got:\n{stdout}"
+        );
     }
 }
 

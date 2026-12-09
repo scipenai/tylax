@@ -349,6 +349,10 @@ fn target_kind_from_anchor(kind: &str) -> Option<TargetKind> {
 pub(crate) fn plain_text_from_eval_nodes(nodes: &[ContentNode]) -> String {
     let mut out = String::new();
     for node in nodes {
+        if let Some(double) = node.smart_quote_double() {
+            out.push(if double { '"' } else { '\'' });
+            continue;
+        }
         match node {
             ContentNode::Text(t) | ContentNode::RawSource(t) => out.push_str(t),
             ContentNode::Space => out.push(' '),
