@@ -635,6 +635,23 @@ pub fn convert_caption_text(text: &str) -> String {
                     // Otherwise, just skip the unknown command
                 }
             }
+        } else if ch == '@' {
+            // `@` starts a reference in Typst markup (e.g. jane@example.com),
+            // except inside an active `http://` / `https://` auto-link.
+            if super::context::ProseUrlTracker::ends_in_url(&result) {
+                result.push('@');
+            } else {
+                result.push_str("\\@");
+            }
+        } else if ch == '/' && result.ends_with('/') {
+            if super::context::ProseUrlTracker::ends_in_url(&result)
+                || result.ends_with("http:/")
+                || result.ends_with("https:/")
+            {
+                result.push('/');
+            } else {
+                result.push_str("\\/");
+            }
         } else {
             result.push(ch);
         }
