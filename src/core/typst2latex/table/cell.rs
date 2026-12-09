@@ -4,7 +4,7 @@ use typst_syntax::{ast, SyntaxNode};
 
 use super::{is_empty_spread, is_none_value};
 use crate::core::typst2latex::context::{ConvertContext, EnvironmentContext};
-use crate::core::typst2latex::markup::convert_markup_node;
+use crate::core::typst2latex::markup::{convert_markup_node, enter_quote_session};
 use crate::core::typst2latex::utils::{
     format_latex_color_command, normalize_typst_color_expr, FuncArgs,
 };
@@ -183,6 +183,7 @@ impl LatexCell {
         if content.is_none() {
             let mut cell_ctx = ConvertContext::new();
             cell_ctx.push_env(EnvironmentContext::Table);
+            let _cell_quote_session = enter_quote_session(&cell_ctx);
             let mut found = false;
             for child in node.children() {
                 if child.kind() == SyntaxKind::ContentBlock {

@@ -819,6 +819,7 @@ fn emit_dup_counter_suffix(counter: &str, ctx: &mut ConvertContext) {
 }
 
 pub fn convert_content_nodes_to_latex(nodes: &[ContentNode], ctx: &mut ConvertContext) {
+    let _quote_session = enter_quote_session(ctx);
     let mut buffer = String::new();
 
     let mut i = 0;
@@ -889,6 +890,11 @@ pub fn convert_content_nodes_to_latex(nodes: &[ContentNode], ctx: &mut ConvertCo
             emit_evaluated_term_items(ctx, pairs);
             continue;
         }
+        if let Some(double) = node.smart_quote_double() {
+            flush_typst_chunk(&mut buffer, ctx);
+            emit_smart_quote(double, ctx);
+            continue;
+        }
         match node {
             ContentNode::Space => {
                 flush_typst_chunk(&mut buffer, ctx);
@@ -953,11 +959,9 @@ pub fn convert_content_nodes_to_latex(nodes: &[ContentNode], ctx: &mut ConvertCo
                     .trim_end_matches(".yml")
                     .trim_end_matches(".yaml")
                     .trim_end_matches(".bib");
+                let bib_style = map_typst_bib_style(style.as_deref());
                 ctx.ensure_paragraph_break();
-                ctx.push_line(&format!(
-                    r"\bibliographystyle{{{}}}",
-                    style.clone().unwrap_or_else(|| "plain".to_string())
-                ));
+                ctx.push_line(&format!(r"\bibliographystyle{{{bib_style}}}"));
                 ctx.push_line(&format!(r"\bibliography{{{}}}", bib_name));
                 ctx.last_token = TokenType::Command;
             }
@@ -1147,6 +1151,7 @@ pub fn convert_ref_supplement(node: &SyntaxNode, ctx: &mut ConvertContext) -> Op
 }
 
 pub fn convert_markup_node(node: &SyntaxNode, ctx: &mut ConvertContext) {
+    let _quote_session = enter_quote_session(ctx);
     match node.kind() {
         SyntaxKind::Markup => {
             // Process children, but group consecutive list items into list environments
@@ -1182,6 +1187,13 @@ pub fn convert_markup_node(node: &SyntaxNode, ctx: &mut ConvertContext) {
                 push_escaped_latex_text(ctx, sh.get().encode_utf8(&mut buf));
                 ctx.last_token = TokenType::Text;
             }
+        }
+
+        SyntaxKind::SmartQuote => {
+            let double = node
+                .cast::<ast::SmartQuote>()
+                .map_or_else(|| node.text() == "\"", |q| q.double());
+            emit_smart_quote(double, ctx);
         }
 
         // Escape sequences: \$, \#, \%, \u{...}, etc.
@@ -2301,6 +2313,7 @@ fn convert_table_to_latex(children: &[&SyntaxNode], ctx: &mut ConvertContext, ru
                 SyntaxKind::ContentBlock | SyntaxKind::Markup | SyntaxKind::Equation => {
                     let mut cell_ctx = ConvertContext::new();
                     cell_ctx.push_env(EnvironmentContext::Table);
+                    let _cell_quote_session = enter_quote_session(&cell_ctx);
                     convert_markup_node(child, &mut cell_ctx);
                     let content = cell_ctx.finish_into(ctx);
                     let mut cell = LatexCell::new(content);
@@ -2326,6 +2339,8 @@ fn convert_table_to_latex(children: &[&SyntaxNode], ctx: &mut ConvertContext, ru
                                             // Plain content like [Type A] or $x$
                                             let mut cell_ctx = ConvertContext::new();
                                             cell_ctx.push_env(EnvironmentContext::Table);
+                                            let _cell_quote_session =
+                                                enter_quote_session(&cell_ctx);
                                             convert_markup_node(header_child, &mut cell_ctx);
                                             let content = cell_ctx.finish_into(ctx);
                                             let mut cell = LatexCell::new(content);
@@ -2450,6 +2465,7 @@ fn convert_table_to_latex(children: &[&SyntaxNode], ctx: &mut ConvertContext, ru
                             // Regular cell (other function call)
                             let mut cell_ctx = ConvertContext::new();
                             cell_ctx.push_env(EnvironmentContext::Table);
+                            let _cell_quote_session = enter_quote_session(&cell_ctx);
                             convert_markup_node(child, &mut cell_ctx);
                             let content = cell_ctx.finish_into(ctx);
                             if !content.is_empty() {
@@ -2950,6 +2966,7 @@ fn convert_link_to_latex(children: &[&SyntaxNode], ctx: &mut ConvertContext) {
                 }
             } else if child.kind() == SyntaxKind::ContentBlock {
                 let mut text_ctx = ConvertContext::new();
+                let _text_quote_session = enter_quote_session(&text_ctx);
                 convert_markup_node(child, &mut text_ctx);
                 text = text_ctx.finish_into(ctx);
             }
@@ -3052,10 +3069,25 @@ fn convert_label_to_latex(children: &[&SyntaxNode], ctx: &mut ConvertContext) {
     }
 }
 
+fn map_typst_bib_style(style: Option<&str>) -> String {
+    let raw = style
+        .map(|s| s.trim().trim_matches('"').trim_matches('\'').trim())
+        .filter(|s| !s.is_empty());
+    let Some(raw) = raw else {
+        return "plain".to_string();
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "ieee" | "institute-of-electrical-and-electronics-engineers" => "IEEEtran".to_string(),
+        "alphanumeric" => "alpha".to_string(),
+        "apa" | "american-psychological-association" => "apalike".to_string(),
+        _ => raw.to_string(),
+    }
+}
+
 fn convert_bibliography_to_latex(children: &[&SyntaxNode], ctx: &mut ConvertContext) {
     let args = FuncArgs::from_func_call(children);
     let mut bib_file = String::new();
-    let style = args.named_text("style").unwrap_or("plain").to_string();
+    let style = map_typst_bib_style(args.named_text("style"));
 
     if let Some(first_node) = args.first_node() {
         if first_node.kind() == SyntaxKind::Str {
@@ -3646,6 +3678,7 @@ fn convert_list_to_latex(children: &[&SyntaxNode], ctx: &mut ConvertContext, is_
                 let mut item_ctx = ConvertContext::new();
                 item_ctx.options = ctx.options.clone();
                 item_ctx.list_depth = ctx.list_depth;
+                let _item_quote_session = enter_quote_session(&item_ctx);
                 convert_markup_node(child, &mut item_ctx);
                 let item_text = item_ctx.finish_into(ctx);
                 ctx.push(&item_text);
@@ -4075,6 +4108,489 @@ fn push_escaped_latex_text(ctx: &mut ConvertContext, text: &str) {
         ctx.push("{}");
     }
     ctx.push(&escaped);
+}
+
+fn skip_balanced_braces(s: &str, open_brace_idx: usize) -> usize {
+    let mut depth = 0usize;
+    let mut i = open_brace_idx;
+    while i < s.len() {
+        let Some(ch) = s[i..].chars().next() else {
+            break;
+        };
+        let next = i + ch.len_utf8();
+        match ch {
+            '\\' => {
+                if let Some(esc) = s[next..].chars().next() {
+                    i = next + esc.len_utf8();
+                } else {
+                    i = next;
+                }
+            }
+            '{' => {
+                depth += 1;
+                i = next;
+            }
+            '}' => {
+                depth -= 1;
+                i = next;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => i = next,
+        }
+    }
+    s.len()
+}
+
+#[derive(Debug, Clone, Copy)]
+struct QuoteScanState {
+    double_depth: usize,
+    single_depth: usize,
+    in_inline_math: bool,
+    in_display_math: bool,
+    in_comment: bool,
+    at_line_start: bool,
+    prev_was_newline: bool,
+}
+
+impl QuoteScanState {
+    fn fresh_line_start() -> Self {
+        Self {
+            double_depth: 0,
+            single_depth: 0,
+            in_inline_math: false,
+            in_display_math: false,
+            in_comment: false,
+            at_line_start: true,
+            prev_was_newline: false,
+        }
+    }
+
+    fn advance(&mut self, s: &str) {
+        let bytes = s.as_bytes();
+        let mut i = 0usize;
+
+        while i < bytes.len() {
+            let Some(ch) = s[i..].chars().next() else {
+                break;
+            };
+            if ch == '\r' {
+                i += 1;
+                continue;
+            }
+            if ch == '\n' {
+                if self.prev_was_newline {
+                    *self = Self::fresh_line_start();
+                    self.prev_was_newline = true;
+                } else {
+                    self.in_comment = false;
+                    self.at_line_start = true;
+                    self.prev_was_newline = true;
+                }
+                i += 1;
+                continue;
+            }
+
+            self.prev_was_newline = false;
+
+            if self.in_comment {
+                i += ch.len_utf8();
+                continue;
+            }
+            if self.at_line_start && matches!(ch, ' ' | '\t') {
+                i += 1;
+                continue;
+            }
+
+            let was_line_start = self.at_line_start;
+            self.at_line_start = false;
+            let rem = &s[i..];
+
+            if self.in_display_math {
+                if rem.starts_with("$$") || rem.starts_with(r"\]") {
+                    self.in_display_math = false;
+                    i += 2;
+                    continue;
+                }
+                if ch == '\\' {
+                    i += 1;
+                    if let Some(next) = s[i..].chars().next() {
+                        i += next.len_utf8();
+                    }
+                    continue;
+                }
+                i += ch.len_utf8();
+                continue;
+            }
+
+            if self.in_inline_math {
+                if rem.starts_with(r"\)") {
+                    self.in_inline_math = false;
+                    i += 2;
+                    continue;
+                }
+                if ch == '$' {
+                    self.in_inline_math = false;
+                    i += 1;
+                    continue;
+                }
+                if ch == '\\' {
+                    i += 1;
+                    if let Some(next) = s[i..].chars().next() {
+                        i += next.len_utf8();
+                    }
+                    continue;
+                }
+                i += ch.len_utf8();
+                continue;
+            }
+
+            match ch {
+                '%' => {
+                    self.in_comment = true;
+                    i += 1;
+                }
+                '$' => {
+                    if rem.starts_with("$$") {
+                        self.in_display_math = true;
+                        i += 2;
+                    } else {
+                        self.in_inline_math = true;
+                        i += 1;
+                    }
+                }
+                '\\' => {
+                    if was_line_start
+                        && (rem.starts_with(r"\begin{")
+                            || rem.starts_with(r"\end{")
+                            || [
+                                r"\item",
+                                r"\section",
+                                r"\subsection",
+                                r"\subsubsection",
+                                r"\chapter",
+                                r"\paragraph",
+                                r"\subparagraph",
+                            ]
+                            .iter()
+                            .any(|cmd| {
+                                rem.strip_prefix(cmd).is_some_and(|after| {
+                                    !after.starts_with(|c: char| c.is_ascii_alphabetic())
+                                })
+                            }))
+                    {
+                        self.double_depth = 0;
+                        self.single_depth = 0;
+                    }
+
+                    if rem.starts_with(r"\[") {
+                        self.in_display_math = true;
+                        i += 2;
+                    } else if rem.starts_with(r"\(") {
+                        self.in_inline_math = true;
+                        i += 2;
+                    } else if let Some(after_verb) = rem.strip_prefix(r"\verb") {
+                        let after_star = after_verb.strip_prefix('*').unwrap_or(after_verb);
+                        if let Some(delim) = after_star
+                            .chars()
+                            .next()
+                            .filter(|c| !c.is_ascii_alphabetic() && !matches!(c, '\n' | '\r'))
+                        {
+                            let mut j = i + (rem.len() - after_star.len()) + delim.len_utf8();
+                            while j < bytes.len() {
+                                let c = s[j..].chars().next().unwrap();
+                                if c == '\n' {
+                                    self.at_line_start = true;
+                                    self.prev_was_newline = true;
+                                    j += 1;
+                                    break;
+                                }
+                                if c == '\r' {
+                                    j += 1;
+                                    break;
+                                }
+                                j += c.len_utf8();
+                                if c == delim {
+                                    break;
+                                }
+                            }
+                            i = j;
+                        } else {
+                            i += 1;
+                        }
+                    } else if rem.starts_with(r"\texttt{") {
+                        i = skip_balanced_braces(s, i + r"\texttt".len());
+                    } else if let Some(after_lst) = rem.strip_prefix(r"\lstinline") {
+                        if !after_lst.starts_with(|c: char| c.is_ascii_alphabetic()) {
+                            let trimmed = after_lst.trim_start_matches([' ', '\t']);
+                            let mut pos = i + (rem.len() - trimmed.len());
+                            if s[pos..].starts_with('{') {
+                                i = skip_balanced_braces(s, pos);
+                            } else if let Some(delim) = s[pos..]
+                                .chars()
+                                .next()
+                                .filter(|c| !matches!(c, '\n' | '\r'))
+                            {
+                                pos += delim.len_utf8();
+                                while pos < bytes.len() {
+                                    let c = s[pos..].chars().next().unwrap();
+                                    if c == '\n' {
+                                        self.at_line_start = true;
+                                        self.prev_was_newline = true;
+                                        pos += 1;
+                                        break;
+                                    }
+                                    if c == '\r' {
+                                        pos += 1;
+                                        break;
+                                    }
+                                    pos += c.len_utf8();
+                                    if c == delim {
+                                        break;
+                                    }
+                                }
+                                i = pos;
+                            } else {
+                                i = pos;
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    } else {
+                        i += 1;
+                        if let Some(next) = s[i..].chars().next() {
+                            if !matches!(next, '\n' | '\r') {
+                                i += next.len_utf8();
+                            }
+                        }
+                    }
+                }
+                '`' => {
+                    if rem.starts_with("``") {
+                        self.double_depth += 1;
+                        i += 2;
+                    } else {
+                        self.single_depth += 1;
+                        i += 1;
+                    }
+                }
+                '\'' => {
+                    if rem.starts_with("''") {
+                        self.double_depth = self.double_depth.saturating_sub(1);
+                        i += 2;
+                    } else {
+                        self.single_depth = self.single_depth.saturating_sub(1);
+                        i += 1;
+                    }
+                }
+                _ => {
+                    i += ch.len_utf8();
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ActiveQuoteSession {
+    ctx_addr: usize,
+    buf_ptr: usize,
+    scanned_len: usize,
+    tail: [u8; 16],
+    tail_len: u8,
+    state: QuoteScanState,
+}
+
+thread_local! {
+    static ACTIVE_QUOTE_SESSIONS: RefCell<Vec<ActiveQuoteSession>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) struct QuoteSessionGuard {
+    ctx_addr: Option<usize>,
+}
+
+impl Drop for QuoteSessionGuard {
+    fn drop(&mut self) {
+        let Some(ctx_addr) = self.ctx_addr else {
+            return;
+        };
+        ACTIVE_QUOTE_SESSIONS.with(|sessions| {
+            let mut sessions = sessions.borrow_mut();
+            if let Some(pos) = sessions.iter().rposition(|s| s.ctx_addr == ctx_addr) {
+                sessions.remove(pos);
+            }
+        });
+    }
+}
+
+fn capture_tail(bytes: &[u8]) -> ([u8; 16], u8) {
+    let tail_len = bytes.len().min(16);
+    let mut tail = [0u8; 16];
+    tail[..tail_len].copy_from_slice(&bytes[bytes.len() - tail_len..]);
+    (tail, tail_len as u8)
+}
+
+fn scan_quote_state_from_last_paragraph(output: &str) -> QuoteScanState {
+    if output.is_empty() {
+        return QuoteScanState::fresh_line_start();
+    }
+    let para_start = [
+        output.rfind("\n\n").map(|pos| pos + 2),
+        output.rfind("\r\n\r\n").map(|pos| pos + 4),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+    .unwrap_or(0);
+
+    let mut state = QuoteScanState::fresh_line_start();
+    state.advance(&output[para_start..]);
+    state
+}
+
+pub(crate) fn enter_quote_session(ctx: &ConvertContext) -> QuoteSessionGuard {
+    let ctx_addr = (ctx as *const ConvertContext) as usize;
+    let already_active = ACTIVE_QUOTE_SESSIONS.with(|sessions| {
+        sessions
+            .borrow()
+            .iter()
+            .rev()
+            .any(|s| s.ctx_addr == ctx_addr)
+    });
+    if already_active {
+        return QuoteSessionGuard { ctx_addr: None };
+    }
+
+    let state = scan_quote_state_from_last_paragraph(&ctx.output);
+    let bytes = ctx.output.as_bytes();
+    let (tail, tail_len) = capture_tail(bytes);
+    let session = ActiveQuoteSession {
+        ctx_addr,
+        buf_ptr: bytes.as_ptr() as usize,
+        scanned_len: bytes.len(),
+        tail,
+        tail_len,
+        state,
+    };
+    ACTIVE_QUOTE_SESSIONS.with(|sessions| {
+        sessions.borrow_mut().push(session);
+    });
+    QuoteSessionGuard {
+        ctx_addr: Some(ctx_addr),
+    }
+}
+
+fn session_matches(session: &ActiveQuoteSession, ctx: &ConvertContext) -> bool {
+    let bytes = ctx.output.as_bytes();
+    if session.buf_ptr != bytes.as_ptr() as usize
+        || bytes.len() < session.scanned_len
+        || !ctx.output.is_char_boundary(session.scanned_len)
+    {
+        return false;
+    }
+    let tail_len = session.tail_len as usize;
+    let tail_start = session.scanned_len - tail_len;
+    bytes[tail_start..session.scanned_len] == session.tail[..tail_len]
+}
+
+fn get_or_advance_quote_state(ctx: &ConvertContext) -> QuoteScanState {
+    let ctx_addr = (ctx as *const ConvertContext) as usize;
+    let active = ACTIVE_QUOTE_SESSIONS.with(|sessions| {
+        sessions
+            .borrow()
+            .iter()
+            .rev()
+            .find(|s| s.ctx_addr == ctx_addr && session_matches(s, ctx))
+            .copied()
+    });
+
+    if let Some(session) = active {
+        let mut state = session.state;
+        state.advance(&ctx.output[session.scanned_len..]);
+        return state;
+    }
+
+    scan_quote_state_from_last_paragraph(&ctx.output)
+}
+
+fn store_quote_state(ctx: &ConvertContext, state: QuoteScanState) {
+    let ctx_addr = (ctx as *const ConvertContext) as usize;
+    let bytes = ctx.output.as_bytes();
+    let (tail, tail_len) = capture_tail(bytes);
+    let buf_ptr = bytes.as_ptr() as usize;
+    let scanned_len = bytes.len();
+
+    ACTIVE_QUOTE_SESSIONS.with(|sessions| {
+        let mut sessions = sessions.borrow_mut();
+        if let Some(session) = sessions.iter_mut().rev().find(|s| s.ctx_addr == ctx_addr) {
+            session.buf_ptr = buf_ptr;
+            session.scanned_len = scanned_len;
+            session.tail = tail;
+            session.tail_len = tail_len;
+            session.state = state;
+        }
+    });
+}
+
+fn prev_single_quote_char(output: &str) -> Option<char> {
+    let mut s = output;
+    while s.ends_with('}') && !s.ends_with("{}") && !s.ends_with("\\}") {
+        s = &s[..s.len() - 1];
+    }
+    s.chars().last()
+}
+
+fn forces_opening_quote(output: &str) -> bool {
+    output
+        .chars()
+        .last()
+        .is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[' | '{' | '~' | '\u{00A0}'))
+}
+
+/// Emit context-sensitive LaTeX quotes for a Typst `SmartQuote` (`'` or `"`).
+fn emit_smart_quote(double: bool, ctx: &mut ConvertContext) {
+    let mut state = get_or_advance_quote_state(ctx);
+    let force_open = forces_opening_quote(&ctx.output);
+    let before_len = ctx.output.len();
+    if double {
+        let is_open = force_open
+            || (state.double_depth == 0
+                && !ctx
+                    .output
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_ascii_digit()));
+        if is_open {
+            if ctx.output.ends_with('`') {
+                ctx.push("{}");
+            }
+            ctx.push("``");
+        } else {
+            if ctx.output.ends_with('\'') {
+                ctx.push("{}");
+            }
+            ctx.push("''");
+        }
+    } else {
+        let is_open = force_open
+            || (state.single_depth == 0
+                && !prev_single_quote_char(&ctx.output).is_some_and(|c| c.is_alphanumeric()));
+        if is_open {
+            if ctx.output.ends_with('`') {
+                ctx.push("{}");
+            }
+            ctx.push("`");
+        } else {
+            if ctx.output.ends_with('\'') {
+                ctx.push("{}");
+            }
+            ctx.push("'");
+        }
+    }
+    state.advance(&ctx.output[before_len..]);
+    store_quote_state(ctx, state);
+    ctx.last_token = TokenType::Text;
 }
 
 fn convert_markup_children(children: &[&SyntaxNode], ctx: &mut ConvertContext) {

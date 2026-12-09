@@ -277,3 +277,391 @@ fn text_quotes_and_at_signs_respect_boundaries() {
     assert!(!literal_doc.contains("preamble"), "{literal_doc}");
     assert!(!literal_doc.contains("\\@"), "{literal_doc}");
 }
+
+#[test]
+fn tikz_node_labels_translate_latex_and_math_in_standalone_and_document_modes() {
+    let tikz = concat!(
+        r"\begin{tikzpicture}",
+        "\n",
+        r"  \draw[->] (z) -- node[above left] {$\dfrac{\partial z}{\partial x}$} (x);",
+        "\n",
+        r"  \node (lbl) at (1,2) {50\% of \textbf{items} with $x = 1$ and [0, 1) at (9,9)};",
+        "\n",
+        r"  \node at (2,0) {\(\frac{a}{b}\)};",
+        "\n",
+        r"\end{tikzpicture}",
+    );
+
+    let standalone = tylax::tikz::convert_tikz_to_cetz(tikz);
+    let doc = format!(
+        "\\documentclass{{article}}\n\\usepackage{{tikz}}\n\\begin{{document}}\n{tikz}\n\\end{{document}}\n"
+    );
+    let full_doc = latex_document_to_typst(&doc);
+
+    for out in [&standalone, &full_doc] {
+        assert!(
+            out.contains("[$display(frac(partial z, partial x))$]"),
+            "missing converted math in:\n{out}"
+        );
+        assert!(
+            out.contains("anchor: \"east\""),
+            "missing CeTZ anchor in:\n{out}"
+        );
+        assert!(
+            out.contains(
+                r#"content((1, 2), [50% of *items* with $x = 1$ and \[0, 1) at (9,9)], name: "lbl")"#
+            ),
+            "missing mixed label / coordinate preservation in:\n{out}"
+        );
+        assert!(
+            out.contains("content((2, 0), [$a/b$])"),
+            "missing inline \\(\\) math conversion in:\n{out}"
+        );
+        assert!(
+            !out.contains(r"\dfrac") && !out.contains(r"\partial") && !out.contains(r"\textbf"),
+            "raw LaTeX leaked into CeTZ content in:\n{out}"
+        );
+    }
+
+    // Ensure the document preamble did not leak inside any content(...) label.
+    for line in full_doc
+        .lines()
+        .filter(|l| l.trim_start().starts_with("content("))
+    {
+        assert!(!line.contains("#set page"), "preamble leaked into {line}");
+    }
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn cli_tikz_node_labels_translate_latex_in_tikz_and_document_modes() {
+    use std::process::Command;
+
+    let dir = std::env::temp_dir().join(format!(
+        "tylax-cli-tikz-labels-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after epoch")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let tikz_src = "\\begin{tikzpicture}\n\\draw[->] (z) -- node[above left] {$\\dfrac{\\partial z}{\\partial x}$} (x);\n\\end{tikzpicture}\n";
+    let tikz_path = dir.join("fig.tex");
+    std::fs::write(&tikz_path, tikz_src).expect("write fig.tex");
+
+    let tikz_out = Command::new(env!("CARGO_BIN_EXE_t2l"))
+        .arg("tikz")
+        .arg(&tikz_path)
+        .output()
+        .expect("run t2l tikz");
+    assert!(tikz_out.status.success(), "{tikz_out:?}");
+    let tikz_stdout = String::from_utf8_lossy(&tikz_out.stdout);
+    assert!(
+        tikz_stdout.contains("[$display(frac(partial z, partial x))$]")
+            && !tikz_stdout.contains(r"\dfrac"),
+        "t2l tikz got:\n{tikz_stdout}"
+    );
+
+    let doc_src = format!(
+        "\\documentclass{{article}}\n\\usepackage{{tikz}}\n\\begin{{document}}\n{tikz_src}\\end{{document}}\n"
+    );
+    let doc_path = dir.join("doc.tex");
+    std::fs::write(&doc_path, &doc_src).expect("write doc.tex");
+
+    let doc_out = Command::new(env!("CARGO_BIN_EXE_t2l"))
+        .arg(&doc_path)
+        .args(["-d", "l2t", "-f"])
+        .output()
+        .expect("run t2l -d l2t");
+    assert!(doc_out.status.success(), "{doc_out:?}");
+    let doc_stdout = String::from_utf8_lossy(&doc_out.stdout);
+    assert!(
+        doc_stdout.contains("[$display(frac(partial z, partial x))$]")
+            && !doc_stdout.contains(r"\dfrac"),
+        "t2l -d l2t got:\n{doc_stdout}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tikz_unicode_node_names_and_prose_slashes_remain_compilable() {
+    let tikz = concat!(
+        r"\begin{tikzpicture}",
+        "\n",
+        r"  \node (café) at (1,0) {A // B};",
+        "\n",
+        r"  \draw (café) -- (0,0);",
+        "\n",
+        r"\end{tikzpicture}",
+    );
+    let standalone = tylax::tikz::convert_tikz_to_cetz(tikz);
+    let full_doc = latex_document_to_typst(&format!(
+        "\\begin{{document}}\nProse A // B and C /// D.\n{tikz}\n\\end{{document}}\n"
+    ));
+
+    for out in [&standalone, &full_doc] {
+        assert!(
+            out.contains(r#"content((1, 0), [A /\/ B], name: "café")"#),
+            "Unicode node name and escaped `//` missing in:\n{out}"
+        );
+        assert!(
+            out.contains(r#"line("café", (0, 0))"#),
+            "Unicode coordinate reference missing in:\n{out}"
+        );
+    }
+    assert!(
+        full_doc.contains(r"Prose A /\/ B and C /\/\/ D."),
+        "prose slashes should escape `//` against Typst comments:\n{full_doc}"
+    );
+}
+
+#[test]
+fn tikz_texttt_labels_preserve_square_brackets() {
+    let tikz = r"\begin{tikzpicture}
+  \node at (0,0) {\texttt{http://example.org [a]}};
+  \node at (1,0) {\texttt{a{b} [x]}};
+  \node at (2,0) {\texttt{a\{b\} [x]}};
+\end{tikzpicture}";
+    let standalone = tylax::tikz::convert_tikz_to_cetz(tikz);
+    let doc_src = format!(
+        "\\begin{{document}}\n\\texttt{{http://example.org [a]}} \\texttt{{a{{b}} [x]}} \\texttt{{a\\{{b\\}} [x]}}\n{tikz}\n\\end{{document}}\n"
+    );
+    let full_doc = latex_document_to_typst(&doc_src);
+
+    for out in [&standalone, &full_doc] {
+        assert!(
+            out.contains("content((0, 0), [`http://example.org [a]`])")
+                && out.contains("content((1, 0), [`ab [x]`])")
+                && out.contains("content((2, 0), [`a{b} [x]`])"),
+            "\\texttt conversion mismatch in:\n{out}"
+        );
+    }
+    assert!(
+        full_doc.contains("`http://example.org [a]`")
+            && full_doc.contains("`ab [x]`")
+            && full_doc.contains("`a{b} [x]`"),
+        "full document \\texttt mismatch:\n{full_doc}"
+    );
+}
+
+#[test]
+fn prose_urls_stay_clickable_while_non_url_double_slashes_escape() {
+    let doc = latex_document_to_typst(concat!(
+        r"\begin{document}",
+        "\n",
+        r"See https://example.org/path and http://example.org/a//b and https://example.org/(a)//b and https://example.org/[a]//b and https://example.org/(a[b])//c and https://example.org/(a//b) and A // B and ftp://example.org and https://example.org // note and (https://example.org)//foo and (https://example.org/(a))//b and [https://example.org/[a]]//b.",
+        "\n",
+        r"\end{document}",
+        "\n",
+    ));
+    assert!(doc.contains("https://example.org/path"), "{doc}");
+    assert!(doc.contains("http://example.org/a//b"), "{doc}");
+    assert!(doc.contains("https://example.org/(a)//b"), "{doc}");
+    assert!(doc.contains("https://example.org/[a]//b"), "{doc}");
+    assert!(doc.contains("https://example.org/(a[b])//c"), "{doc}");
+    assert!(doc.contains("https://example.org/(a//b)"), "{doc}");
+    assert!(doc.contains(r"A /\/ B"), "{doc}");
+    assert!(doc.contains(r"ftp:/\/example.org"), "{doc}");
+    assert!(doc.contains(r"https://example.org /\/ note"), "{doc}");
+    assert!(doc.contains(r"(https://example.org)/\/foo"), "{doc}");
+    assert!(doc.contains(r"(https://example.org/(a))/\/b"), "{doc}");
+    assert!(doc.contains(r"[https://example.org/[a]]/\/b"), "{doc}");
+}
+
+#[test]
+fn tikz_and_prose_urls_keep_at_asterisk_and_punctuation_unescaped() {
+    let tikz = r"\begin{tikzpicture}
+  \node at (0,0) {https://www.youtube.com/@creator};
+  \draw (0,0) -- node {https://example.org/a*b} (1,0);
+  \draw (0,1) -- node {https://www.youtube.com/@creator} (1,1);
+  \node at (2,0) {See https://example.org/a\_b\#sec\$1 and jane@example.com and x*y};
+\end{tikzpicture}";
+    let standalone = tylax::tikz::convert_tikz_to_cetz(tikz);
+    let doc = latex_document_to_typst(&format!(
+        "\\begin{{document}}\nProse https://www.youtube.com/@creator and https://example.org/a*b and jane@example.com.\n{tikz}\n\\end{{document}}\n"
+    ));
+
+    for out in [&standalone, &doc] {
+        assert!(
+            out.contains("content((0, 0), [https://www.youtube.com/@creator])"),
+            "standalone/doc \\node URL lost @:\n{out}"
+        );
+        assert!(
+            out.contains("content((0, 0), [https://example.org/a*b])"),
+            "standalone/doc \\draw node URL lost *:\n{out}"
+        );
+        assert!(
+            out.contains("content((0, 1), [https://www.youtube.com/@creator])"),
+            "standalone/doc \\draw node URL lost @:\n{out}"
+        );
+        assert!(
+            out.contains(
+                r"content((2, 0), [See https://example.org/a_b#sec$1 and jane\@example.com and x\*y])"
+            ),
+            "escaped URL punctuation or trailing prose escaping wrong:\n{out}"
+        );
+    }
+    assert!(
+        doc.contains(
+            r"Prose https://www.youtube.com/@creator and https://example.org/a*b and jane\@example.com."
+        ),
+        "prose URL @ or * wrong:\n{doc}"
+    );
+}
+
+#[test]
+fn repeated_double_slashes_without_spaces_scale_linearly() {
+    let body = "a//".repeat(2000);
+    let doc = latex_document_to_typst(&format!("\\begin{{document}}\n{body}\n\\end{{document}}\n"));
+    let expected = "a/\\/".repeat(2000);
+    assert!(
+        doc.contains(&expected),
+        "unexpected repeated-slash conversion"
+    );
+}
+
+#[test]
+fn repeated_headings_and_subbuffers_do_not_leak_prose_url_state() {
+    let mut sections = String::from("\\begin{document}\n");
+    for _ in 0..80 {
+        sections.push_str("\\section*{https://www.youtube.com/@creator}\n");
+        sections.push_str("\\section*{abcdefghwww.youtube.com/@creator//tail}\n");
+        sections.push_str("\\section{https://www.youtube.com/@creator}\n");
+        sections.push_str("\\section{abcdefghwww.youtube.com/@creator//tail}\n");
+    }
+    sections.push_str("\\subsection*{https://www.youtube.com/@creator}\n");
+    sections.push_str("\\subsection*{abcdefghwww.youtube.com/@creator//tail}\n");
+    sections.push_str("\\textbf{https://www.youtube.com/@creator} \\textbf{abcdefghwww.youtube.com/@creator//tail}\n");
+    sections.push_str("\\begin{figure}https://www.youtube.com/@creator\\end{figure}\n");
+    sections.push_str("\\begin{figure}abcdefghwww.youtube.com/@creator//tail\\end{figure}\n");
+    sections.push_str("\\end{document}\n");
+
+    let doc = latex_document_to_typst(&sections);
+    let expected_url = "https://www.youtube.com/@creator";
+    let expected_plain = r"abcdefghwww.youtube.com/\@creator/\/tail";
+
+    assert_eq!(doc.matches(expected_url).count(), 163, "{doc}");
+    assert_eq!(doc.matches(expected_plain).count(), 163, "{doc}");
+    assert!(!doc.contains("@creator//tail"), "{doc}");
+    assert!(!doc.contains("abcdefghwww.youtube.com/@creator"), "{doc}");
+}
+
+#[test]
+fn reused_converter_and_closing_quotes_keep_url_tracking_isolated() {
+    let mut converter = tylax::LatexConverter::new();
+    for _ in 0..80 {
+        let url_doc = converter.convert_document(
+            "\\begin{document}\nhttps://www.youtube.com/@creator\n\\end{document}\n",
+        );
+        assert!(
+            url_doc.contains("https://www.youtube.com/@creator"),
+            "{url_doc}"
+        );
+
+        let plain_doc = converter.convert_document(
+            "\\begin{document}\nabcdefghwww.youtube.com/@creator//tail\n\\end{document}\n",
+        );
+        assert!(
+            plain_doc.contains(r"abcdefghwww.youtube.com/\@creator/\/tail"),
+            "{plain_doc}"
+        );
+        assert!(!plain_doc.contains("@creator//tail"), "{plain_doc}");
+    }
+
+    let quotes_and_url = format!(
+        "\\begin{{document}}\n{} https://www.youtube.com/@creator and a//b\n\\end{{document}}\n",
+        "a''".repeat(2000)
+    );
+    let converted = latex_document_to_typst(&quotes_and_url);
+    assert!(
+        converted.contains("https://www.youtube.com/@creator and a/\\/b"),
+        "{converted}"
+    );
+}
+
+#[test]
+fn formatted_urls_do_not_absorb_closing_strong_or_emph_delimiters() {
+    let tikz = r"\begin{tikzpicture}
+  \node at (0,0) {\textbf{https://example.org/path}};
+  \node at (1,0) {\emph{https://example.org/path}};
+\end{tikzpicture}";
+    let standalone_tikz = tylax::tikz::convert_tikz_to_cetz(tikz);
+    assert!(
+        standalone_tikz.contains("content((0, 0), [#strong[https://example.org/path];])")
+            && standalone_tikz.contains("content((1, 0), [#emph[https://example.org/path];])"),
+        "standalone TikZ formatted URL mismatch:\n{standalone_tikz}"
+    );
+
+    let doc = latex_document_to_typst(&format!(
+        concat!(
+            r"\begin{{document}}",
+            "\n",
+            r"Plain \textbf{{hello}} and \emph{{world}}.",
+            "\n",
+            r"A \textbf{{https://example.org/path}} B \emph{{https://example.org/path}} C \textit{{https://example.org/path}}.",
+            "\n",
+            r"D \textbf{{See https://example.org/path}} E \emph{{https://example.org/a\_b}} F \textbf{{https://example.org/a*b}} G \textbf{{https://www.youtube.com/@creator}}.",
+            "\n",
+            r"H \textbf{{https://example.org/path}}(x) I \textbf{{https://example.org/path}}[y] J \textbf{{https://example.org/path}}; next K \textbf{{https://example.org/path}}//tail.",
+            "\n",
+            r"L \emph{{\textbf{{https://example.org/path}}}}.",
+            "\n",
+            r"\subparagraph{{https://example.org/path}}",
+            "\n",
+            r"\subparagraph*{{https://example.org/path}}",
+            "\n",
+            r"\begin{{theorem}}See https://example.org/path\end{{theorem}}",
+            "\n",
+            r"\begin{{figure}}\caption{{\textbf{{https://example.org/path}} and \emph{{https://example.org/path}}}}\end{{figure}}",
+            "\n",
+            "{tikz}\n",
+            r"\end{{document}}",
+            "\n",
+        ),
+        tikz = tikz
+    ));
+
+    assert!(doc.contains("Plain *hello* and _world_."), "{doc}");
+    assert!(
+        doc.contains("A #strong[https://example.org/path]; B #emph[https://example.org/path]; C #emph[https://example.org/path];."),
+        "{doc}"
+    );
+    assert!(
+        doc.contains("D #strong[See https://example.org/path]; E #emph[https://example.org/a_b]; F #strong[https://example.org/a*b]; G #strong[https://www.youtube.com/@creator];."),
+        "{doc}"
+    );
+    assert!(
+        doc.contains("H #strong[https://example.org/path];(x) I #strong[https://example.org/path];[y] J #strong[https://example.org/path];; next K #strong[https://example.org/path];/\\/tail."),
+        "{doc}"
+    );
+    assert!(
+        doc.contains("L _#strong[https://example.org/path];_."),
+        "{doc}"
+    );
+    assert_eq!(
+        doc.matches("#emph[https://example.org/path];").count(),
+        6,
+        "{doc}"
+    );
+    assert!(
+        doc.contains("#emph[See https://example.org/path];"),
+        "{doc}"
+    );
+    assert!(
+        doc.contains(
+            "caption: [#strong[https://example.org/path]; and #emph[https://example.org/path];]"
+        ),
+        "{doc}"
+    );
+    assert!(
+        doc.contains("content((0, 0), [#strong[https://example.org/path];])")
+            && doc.contains("content((1, 0), [#emph[https://example.org/path];])"),
+        "{doc}"
+    );
+    assert!(!doc.contains("*https://example.org"), "{doc}");
+    assert!(!doc.contains("_https://example.org"), "{doc}");
+    assert!(!doc.contains("https://example.org/path*"), "{doc}");
+    assert!(!doc.contains("https://example.org/path_"), "{doc}");
+}

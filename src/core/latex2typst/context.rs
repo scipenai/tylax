@@ -27,9 +27,9 @@ use super::{parse_latex, ConversionResult, ConversionWarning, WarningKind};
 use super::utils::{
     brackets_balanced, clean_whitespace, convert_caption_text, ends_with_unescaped_backslash,
     extract_arg_content, extract_arg_content_untrimmed, extract_arg_content_with_braces,
-    extract_curly_inner_content, has_more_open_braces, protect_top_level_comma,
-    protect_zero_arg_commands, restore_protected_commands, sanitize_label, scan_brackets,
-    BracketScanner,
+    extract_curly_inner_content, extract_texttt_content, has_more_open_braces,
+    protect_top_level_comma, protect_zero_arg_commands, restore_protected_commands, sanitize_label,
+    scan_brackets, BracketScanner,
 };
 
 /// Marker for a `\big`-style vertical delimiter, paired during math cleanup.
@@ -584,6 +584,8 @@ pub struct LatexConverter {
     /// Whether we are converting an embedded math content block (`#text[...]`,
     /// `#strong[...]`, `#emph[...]`), where Typst markup syntax chars must be escaped.
     pub(crate) in_math_text_block: bool,
+    /// Incremental Typst auto-linked URL state for `TokenSlash` in prose mode.
+    pub(crate) prose_url: ProseUrlTracker,
 }
 
 /// A `ClauseArgument` is a *required* argument iff it does not carry an
@@ -1532,6 +1534,346 @@ fn elements_form_math_slash(prev: &SyntaxElement, next: &SyntaxElement) -> bool 
     (prev_mathy && (next_mathy || next_word)) || (prev_word && next_mathy)
 }
 
+fn advance_typst_url_char(brackets: &mut Vec<u8>, c: char) -> bool {
+    match c {
+        '0'..='9'
+        | 'a'..='z'
+        | 'A'..='Z'
+        | '!'
+        | '#'
+        | '$'
+        | '%'
+        | '&'
+        | '*'
+        | '+'
+        | ','
+        | '-'
+        | '.'
+        | '/'
+        | ':'
+        | ';'
+        | '='
+        | '?'
+        | '@'
+        | '_'
+        | '~'
+        | '\'' => true,
+        '[' => {
+            brackets.push(b'[');
+            true
+        }
+        '(' => {
+            brackets.push(b'(');
+            true
+        }
+        ']' => brackets.pop() == Some(b'['),
+        ')' => brackets.pop() == Some(b'('),
+        _ => false,
+    }
+}
+
+#[derive(Debug)]
+struct ActiveUrlBuffer {
+    output_addr: usize,
+    scanned_len: usize,
+    active_brackets: Option<Vec<u8>>,
+}
+
+/// Incremental tracker for Typst auto-linked `http://` / `https://` URLs in
+/// live `output` buffers, mirroring `typst_syntax::link_prefix` so `TokenSlash`
+/// and URL punctuation checks run in amortized O(1) time per buffer without
+/// leaking state across temporary or reused `String` buffers.
+#[derive(Debug, Default)]
+pub(crate) struct ProseUrlTracker {
+    frames: Vec<ActiveUrlBuffer>,
+}
+
+impl ProseUrlTracker {
+    pub(crate) fn enter_buffer(&mut self, output: &String) -> bool {
+        let addr = (output as *const String) as usize;
+        if self
+            .frames
+            .last()
+            .is_some_and(|frame| frame.output_addr == addr)
+        {
+            return false;
+        }
+        self.frames.push(ActiveUrlBuffer {
+            output_addr: addr,
+            scanned_len: 0,
+            active_brackets: None,
+        });
+        true
+    }
+
+    pub(crate) fn exit_buffer(&mut self, pushed: bool) {
+        if pushed {
+            self.frames.pop();
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.frames.clear();
+    }
+
+    pub(crate) fn on_output_truncated(&mut self, output: &String, new_len: usize) {
+        let addr = (output as *const String) as usize;
+        if let Some(frame) = self.frames.last_mut() {
+            if frame.output_addr == addr && new_len < frame.scanned_len {
+                frame.scanned_len = 0;
+                frame.active_brackets = None;
+            }
+        }
+    }
+
+    pub(crate) fn note_non_url_tail(&mut self, output: &String) {
+        let addr = (output as *const String) as usize;
+        if let Some(frame) = self.frames.last_mut() {
+            if frame.output_addr == addr {
+                frame.active_brackets = None;
+                frame.scanned_len = output.len();
+            }
+        }
+    }
+
+    fn advance_from(active_brackets: &mut Option<Vec<u8>>, output: &str, start: usize) {
+        let mut pos = start;
+        while pos < output.len() {
+            if let Some(brackets) = active_brackets.as_mut() {
+                let mut ended_at = None;
+                for (rel, ch) in output[pos..].char_indices() {
+                    if !advance_typst_url_char(brackets, ch) {
+                        ended_at = Some(pos + rel + ch.len_utf8());
+                        break;
+                    }
+                }
+                if let Some(next_pos) = ended_at {
+                    *active_brackets = None;
+                    pos = next_pos;
+                } else {
+                    break;
+                }
+            } else if let Some(rel) = output[pos..].find("http") {
+                let idx = pos + rel;
+                let rem = &output[idx..];
+                if rem.starts_with("http://") {
+                    *active_brackets = Some(Vec::new());
+                    pos = idx + 7;
+                } else if rem.starts_with("https://") {
+                    *active_brackets = Some(Vec::new());
+                    pos = idx + 8;
+                } else {
+                    pos = idx + 4;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn sync_frame(frame: &mut ActiveUrlBuffer, output: &str) {
+        if output.len() < frame.scanned_len || !output.is_char_boundary(frame.scanned_len) {
+            frame.active_brackets = None;
+            frame.scanned_len = 0;
+        }
+        if frame.active_brackets.is_some() {
+            Self::advance_from(&mut frame.active_brackets, output, frame.scanned_len);
+        } else {
+            let mut search_from = frame.scanned_len.saturating_sub(7);
+            while search_from > 0 && !output.is_char_boundary(search_from) {
+                search_from -= 1;
+            }
+            Self::advance_from(&mut frame.active_brackets, output, search_from);
+        }
+        frame.scanned_len = output.len();
+    }
+
+    pub(crate) fn push_prose_slash(&mut self, output: &mut String) {
+        let addr = (output as *const String) as usize;
+        if let Some(frame) = self.frames.last_mut().filter(|f| f.output_addr == addr) {
+            Self::sync_frame(frame, output);
+            if frame.active_brackets.is_some() {
+                output.push('/');
+            } else if output.ends_with("http:/") || output.ends_with("https:/") {
+                output.push('/');
+                frame.active_brackets = Some(Vec::new());
+            } else {
+                output.push_str("\\/");
+            }
+            frame.scanned_len = output.len();
+            return;
+        }
+
+        let mut active_brackets = None;
+        Self::advance_from(&mut active_brackets, output, 0);
+        if active_brackets.is_some() || output.ends_with("http:/") || output.ends_with("https:/") {
+            output.push('/');
+        } else {
+            output.push_str("\\/");
+        }
+    }
+
+    /// Whether `output` currently ends inside an active Typst `http://` or `https://` URL.
+    pub(crate) fn is_active(&mut self, output: &String) -> bool {
+        let addr = (output as *const String) as usize;
+        if let Some(frame) = self.frames.last_mut().filter(|f| f.output_addr == addr) {
+            Self::sync_frame(frame, output);
+            return frame.active_brackets.is_some();
+        }
+
+        let mut active_brackets = None;
+        Self::advance_from(&mut active_brackets, output, 0);
+        active_brackets.is_some()
+    }
+
+    /// Whether `s` currently ends inside an active Typst `http://` or `https://`
+    /// auto-link, where an immediately following `*` or `_` would be absorbed
+    /// into the link target instead of closing strong/emphasis markup.
+    pub(crate) fn ends_in_url(s: &str) -> bool {
+        let mut active_brackets = None;
+        Self::advance_from(&mut active_brackets, s, 0);
+        active_brackets.is_some()
+    }
+}
+
+/// Length of a balanced Typst `http://` or `https://` auto-linked URL prefix
+/// starting at the beginning of `s`, if any.
+pub(crate) fn balanced_typst_url_prefix_len(s: &str) -> Option<usize> {
+    let scheme_len = if s.starts_with("http://") {
+        7
+    } else if s.starts_with("https://") {
+        8
+    } else {
+        return None;
+    };
+
+    let mut brackets = Vec::new();
+    let mut end = scheme_len;
+    for (rel, ch) in s[scheme_len..].char_indices() {
+        if !advance_typst_url_char(&mut brackets, ch) {
+            break;
+        }
+        end = scheme_len + rel + ch.len_utf8();
+    }
+    if brackets.is_empty() {
+        Some(end)
+    } else {
+        None
+    }
+}
+
+/// Escape unmatched `[` and `]` outside math (`$...$`), raw backtick spans,
+/// and balanced Typst `http://` / `https://` auto-links so the string is safe
+/// inside a Typst `[...]` content block.
+pub(crate) fn escape_unmatched_content_brackets(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut in_math = false;
+    let mut raw_ticks: Option<usize> = None;
+    let mut open_stack: Vec<usize> = Vec::new();
+    let mut escape_positions: Vec<usize> = Vec::new();
+
+    while i < bytes.len() {
+        if let Some(tick_len) = raw_ticks {
+            if bytes[i] == b'`' {
+                let start = i;
+                while i < bytes.len() && bytes[i] == b'`' {
+                    i += 1;
+                }
+                if i - start == tick_len {
+                    raw_ticks = None;
+                }
+                continue;
+            }
+            i += s[i..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+
+        if bytes[i] == b'\\' {
+            i += 1;
+            if i < bytes.len() {
+                i += s[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            continue;
+        }
+
+        if bytes[i] == b'$' {
+            in_math = !in_math;
+            i += 1;
+            continue;
+        }
+
+        if in_math {
+            i += s[i..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            raw_ticks = Some(i - start);
+            continue;
+        }
+
+        if let Some(url_len) = balanced_typst_url_prefix_len(&s[i..]) {
+            if url_len > 0 {
+                i += url_len;
+                continue;
+            }
+        }
+
+        if bytes[i] == b'[' {
+            open_stack.push(i);
+        } else if bytes[i] == b']' && open_stack.pop().is_none() {
+            escape_positions.push(i);
+        }
+        i += s[i..].chars().next().map_or(1, char::len_utf8);
+    }
+
+    escape_positions.extend(open_stack);
+    if escape_positions.is_empty() {
+        return s.to_string();
+    }
+    escape_positions.sort_unstable();
+
+    let mut out = String::with_capacity(s.len() + escape_positions.len());
+    let mut last = 0;
+    for pos in escape_positions {
+        out.push_str(&s[last..pos]);
+        out.push('\\');
+        out.push(bytes[pos] as char);
+        last = pos + 1;
+    }
+    out.push_str(&s[last..]);
+    out
+}
+
+/// Emit Typst bold markup (`*...*`), switching to `#strong[...];` when
+/// `content` ends inside an active Typst auto-link so the closing `*` is
+/// not absorbed into the URL target.
+pub(crate) fn emit_typst_strong(content: &str, output: &mut String) {
+    if ProseUrlTracker::ends_in_url(content) {
+        let safe = escape_unmatched_content_brackets(content);
+        let _ = write!(output, "#strong[{}];", safe);
+    } else {
+        let _ = write!(output, "*{}*", content);
+    }
+}
+
+/// Emit Typst emphasis markup (`_..._`), switching to `#emph[...];` when
+/// `content` ends inside an active Typst auto-link so the closing `_` is
+/// not absorbed into the URL target.
+pub(crate) fn emit_typst_emph(content: &str, output: &mut String) {
+    if ProseUrlTracker::ends_in_url(content) {
+        let safe = escape_unmatched_content_brackets(content);
+        let _ = write!(output, "#emph[{}];", safe);
+    } else {
+        let _ = write!(output, "_{}_", content);
+    }
+}
+
 impl LatexConverter {
     /// Create a new converter with default options
     pub fn new() -> Self {
@@ -1546,6 +1888,7 @@ impl LatexConverter {
             trailing_script: None,
             last_text_apostrophe: None,
             in_math_text_block: false,
+            prose_url: ProseUrlTracker::default(),
         }
     }
 
@@ -1564,6 +1907,7 @@ impl LatexConverter {
             trailing_script: None,
             last_text_apostrophe: None,
             in_math_text_block: false,
+            prose_url: ProseUrlTracker::default(),
         }
     }
 
@@ -1737,6 +2081,7 @@ impl LatexConverter {
         self.trailing_script = None;
         self.last_text_apostrophe = None;
         self.in_math_text_block = false;
+        self.prose_url.clear();
     }
 
     /// Convert a complete LaTeX document to Typst
@@ -1792,6 +2137,46 @@ impl LatexConverter {
 
         // Restore protected commands
         restore_protected_commands(&result)
+    }
+
+    /// Convert an inline LaTeX fragment (such as a TikZ node label) to Typst
+    /// without document preamble or TikZ re-entry.
+    pub(crate) fn convert_inline_latex_fragment(input: &str) -> String {
+        if input.trim().is_empty() {
+            return String::new();
+        }
+
+        let mut converter = Self::with_options(L2TOptions {
+            preamble: PreambleMode::None,
+            expand_macros: false,
+            ..L2TOptions::default()
+        });
+        converter.reset_conversion_state();
+        converter.state.in_preamble = false;
+        converter.state.push_env(EnvironmentContext::TikZ);
+
+        let verbatim = shield_verbatim_regions(input, true);
+        let protected_input = protect_zero_arg_commands(&verbatim.source);
+        let parsed = parse_latex(&protected_input, converter.spec.clone());
+
+        let mut output = String::with_capacity((protected_input.len() * 3 / 2).max(64));
+        converter.visit_tree(&parsed.tree, &mut output);
+
+        let output = converter.resolve_sized_delimiter_pairs(&output);
+        let output = converter.resolve_citations(&output);
+        let cleaned = clean_whitespace(&output);
+        let restored = parsed.restore_literals(cleaned);
+        let restored = verbatim.restorations.restore(restored);
+        restore_protected_commands(&restored).trim().to_string()
+    }
+
+    /// Whether `output` is currently in plain prose inside an active Typst
+    /// `http://` or `https://` URL, where characters valid in `link_prefix`
+    /// (`@`, `*`, `_`, `#`, `$`) must stay unescaped to avoid truncating the link.
+    pub(crate) fn in_prose_url(&mut self, output: &String) -> bool {
+        matches!(self.state.mode, ConversionMode::Text)
+            && !self.in_math_text_block
+            && self.prose_url.is_active(output)
     }
 
     /// Convert math-only LaTeX to Typst
@@ -1961,6 +2346,12 @@ impl LatexConverter {
     /// siblings. Wrap that suffix while visiting the current group, so the style
     /// cannot leak into its parent scope.
     pub fn visit_elements(&mut self, children: &[SyntaxElement], output: &mut String) {
+        let pushed = self.prose_url.enter_buffer(output);
+        self.visit_elements_inner(children, output);
+        self.prose_url.exit_buffer(pushed);
+    }
+
+    fn visit_elements_inner(&mut self, children: &[SyntaxElement], output: &mut String) {
         let mut index = 0;
         while index < children.len() {
             let child = &children[index];
@@ -2227,6 +2618,12 @@ impl LatexConverter {
 
     /// Visit a syntax element (node or token)
     pub fn visit_element(&mut self, elem: SyntaxElement, output: &mut String) {
+        let pushed = self.prose_url.enter_buffer(output);
+        self.visit_element_inner(elem, output);
+        self.prose_url.exit_buffer(pushed);
+    }
+
+    fn visit_element_inner(&mut self, elem: SyntaxElement, output: &mut String) {
         use SyntaxKind::*;
 
         if self.handle_pending_citation(elem.clone(), output)
@@ -2405,9 +2802,15 @@ impl LatexConverter {
                     output.push(' ');
                 }
             }
-            TokenHash => output.push_str("\\#"),
+            TokenHash => {
+                if self.in_prose_url(output) {
+                    output.push('#');
+                } else {
+                    output.push_str("\\#");
+                }
+            }
             TokenUnderscore => {
-                if matches!(self.state.mode, ConversionMode::Math) {
+                if matches!(self.state.mode, ConversionMode::Math) || self.in_prose_url(output) {
                     output.push('_');
                 } else {
                     output.push_str("\\_");
@@ -2428,7 +2831,9 @@ impl LatexConverter {
                     let base = output.trim_end();
                     // Keep the space of a `\ ` line break, or `\'` becomes an escape.
                     if !ends_with_unescaped_backslash(base) {
-                        output.truncate(base.len());
+                        let base_len = base.len();
+                        output.truncate(base_len);
+                        self.prose_url.on_output_truncated(output, base_len);
                     }
                     // In `j_(1)'` Typst primes the subscript, drawing "(1)′";
                     // `j'_(1)` primes the base, as LaTeX's `j_1'` does.
@@ -2440,6 +2845,7 @@ impl LatexConverter {
                             let base_end = output[..script.start].trim_end().len();
                             if base_end > 0 && can_attach_prime(&output[..base_end]) {
                                 output.replace_range(base_end..script.start, "'");
+                                self.prose_url.on_output_truncated(output, base_end);
                                 self.trailing_script = Some(TrailingScript {
                                     start: base_end + 1,
                                     end: output.len(),
@@ -2453,11 +2859,16 @@ impl LatexConverter {
                 } else if !self.in_math_text_block {
                     self.trailing_script = None;
                     let range = elem.text_range();
-                    if self.last_text_apostrophe == Some((output.len(), u32::from(range.start())))
+                    if self.in_prose_url(output) {
+                        output.push('\'');
+                        self.last_text_apostrophe = None;
+                    } else if self.last_text_apostrophe
+                        == Some((output.len(), u32::from(range.start())))
                         && output.ends_with('\'')
                     {
                         output.pop();
                         output.push('\u{201D}');
+                        self.prose_url.note_non_url_tail(output);
                         self.last_text_apostrophe = None;
                     } else {
                         output.push('\'');
@@ -2480,6 +2891,7 @@ impl LatexConverter {
                     while output.ends_with(char::is_whitespace) {
                         output.pop();
                     }
+                    self.prose_url.on_output_truncated(output, output.len());
                     if had_ws && ends_with_unescaped_backslash(output) {
                         // Preserve the space after a Typst forced line break `\`.
                         output.push(' ');
@@ -2496,9 +2908,12 @@ impl LatexConverter {
                         output.pop();
                     }
                     output.push_str(" slash ");
+                    self.prose_url.note_non_url_tail(output);
                     self.state.suppress_next_space = true;
                 } else if self.in_math_text_block {
                     push_escaped_typst_text("/", output);
+                } else if output.ends_with('/') {
+                    self.prose_url.push_prose_slash(output);
                 } else {
                     output.push('/');
                 }
@@ -2508,7 +2923,7 @@ impl LatexConverter {
                     op.is_limits = true;
                     return;
                 }
-                if matches!(self.state.mode, ConversionMode::Math) {
+                if matches!(self.state.mode, ConversionMode::Math) || self.in_prose_url(output) {
                     output.push('*');
                 } else {
                     output.push_str("\\*");
@@ -2519,7 +2934,7 @@ impl LatexConverter {
                     return;
                 }
                 // `@` starts a reference in Typst markup, as in jane@example.com
-                if matches!(self.state.mode, ConversionMode::Math) {
+                if matches!(self.state.mode, ConversionMode::Math) || self.in_prose_url(output) {
                     output.push('@');
                 } else {
                     output.push_str("\\@");
@@ -2609,6 +3024,16 @@ impl LatexConverter {
         None
     }
 
+    /// Extract a `\texttt` argument: strip TeX grouping braces while keeping
+    /// literal `[...]` brackets and unescaping `\{` / `\}`.
+    pub(crate) fn get_required_texttt_arg(&self, cmd: &CmdItem, index: usize) -> Option<String> {
+        cmd.syntax()
+            .children()
+            .filter(is_required_clause)
+            .nth(index)
+            .map(|child| extract_texttt_content(&child).trim().to_string())
+    }
+
     /// Get an optional argument from a command
     pub fn get_optional_arg(&self, cmd: &CmdItem, index: usize) -> Option<String> {
         let mut optional_count = 0;
@@ -2655,11 +3080,11 @@ impl LatexConverter {
                         )
                     })
                     .collect();
-                self.trailing_script = None;
-                self.last_text_apostrophe = None;
+                let previous_trailing_script = self.trailing_script.take();
+                let previous_text_apostrophe = self.last_text_apostrophe.take();
                 self.visit_elements(&content, &mut output);
-                self.trailing_script = None;
-                self.last_text_apostrophe = None;
+                self.trailing_script = previous_trailing_script;
+                self.last_text_apostrophe = previous_text_apostrophe;
                 return Some(trim_converted_arg(&output));
             }
             optional_count += 1;
@@ -2691,11 +3116,11 @@ impl LatexConverter {
                             )
                         })
                         .collect();
-                    self.trailing_script = None;
-                    self.last_text_apostrophe = None;
+                    let previous_trailing_script = self.trailing_script.take();
+                    let previous_text_apostrophe = self.last_text_apostrophe.take();
                     self.visit_elements(&content, &mut output);
-                    self.trailing_script = None;
-                    self.last_text_apostrophe = None;
+                    self.trailing_script = previous_trailing_script;
+                    self.last_text_apostrophe = previous_text_apostrophe;
                     return Some(trim_converted_arg(&output));
                 }
                 required_count += 1;
@@ -3610,5 +4035,34 @@ impl LatexConverter {
 impl Default for LatexConverter {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_visit_node_does_not_leak_prose_url_across_reused_buffers() {
+        let mut conv = LatexConverter::new();
+        conv.state.in_preamble = false;
+
+        let url_parsed = parse_latex("https://www.youtube.com/@creator", conv.spec.clone());
+        let plain_parsed = parse_latex("abcdefghwww.youtube.com/@creator//tail", conv.spec.clone());
+
+        for _ in 0..80 {
+            let mut url_out = String::with_capacity(64);
+            conv.visit_node(&url_parsed.tree, &mut url_out);
+            assert_eq!(url_out.trim(), "https://www.youtube.com/@creator");
+            drop(url_out);
+
+            let mut plain_out = String::with_capacity(64);
+            conv.visit_node(&plain_parsed.tree, &mut plain_out);
+            assert_eq!(
+                plain_out.trim(),
+                r"abcdefghwww.youtube.com/\@creator/\/tail"
+            );
+            assert!(!plain_out.contains("@creator//tail"), "{plain_out}");
+        }
     }
 }

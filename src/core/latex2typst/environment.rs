@@ -7,7 +7,8 @@ use rowan::ast::AstNode;
 use std::fmt::Write;
 
 use super::context::{
-    env_header_args_with_braces, ConversionMode, EnvironmentContext, LatexConverter,
+    env_header_args_with_braces, push_escaped_typst_text, ConversionMode, EnvironmentContext,
+    LatexConverter,
 };
 use super::markup::convert_dimension;
 use super::table::{parse_with_grid_parser, CellAlign, FULL_RULE_MARKER, PARTIAL_RULE_MARKER};
@@ -1144,10 +1145,15 @@ fn convert_minted(conv: &mut LatexConverter, node: &SyntaxNode, output: &mut Str
 
 /// Convert a tikzpicture environment
 fn convert_tikz(conv: &mut LatexConverter, node: &SyntaxNode, output: &mut String) {
+    let tikz_source = node.text().to_string();
+    if conv.state.is_inside(&EnvironmentContext::TikZ) {
+        push_escaped_typst_text(tikz_source.trim(), output);
+        return;
+    }
+
     conv.state.push_env(EnvironmentContext::TikZ);
 
     // Use the TikZ to CeTZ transpiler
-    let tikz_source = node.text().to_string();
     let cetz_code = crate::tikz::convert_tikz_to_cetz(&tikz_source);
 
     output.push_str("\n// TikZ converted to CeTZ\n");
@@ -1227,13 +1233,11 @@ fn convert_theorem(
     let use_italic_body = matches!(style, TheoremStyle::Plain) && !is_proof;
 
     if use_italic_body {
-        output.push('_');
-    }
-
-    conv.visit_env_content(node, output);
-
-    if use_italic_body {
-        output.push('_');
+        let mut body = String::new();
+        conv.visit_env_content(node, &mut body);
+        super::context::emit_typst_emph(&body, output);
+    } else {
+        conv.visit_env_content(node, output);
     }
 
     // Proof gets QED symbol

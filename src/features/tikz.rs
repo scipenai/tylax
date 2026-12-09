@@ -30,7 +30,8 @@ use std::fmt::Write;
 lazy_static! {
     // Coordinate patterns (used in Coordinate::parse)
     static ref COORD_ABS: Regex = Regex::new(r"\((-?[\d.]+)\s*,\s*(-?[\d.]+)\)").unwrap();
-    static ref COORD_NAMED: Regex = Regex::new(r"\(([a-zA-Z][\w.]*)\)").unwrap();
+    static ref COORD_NAMED: Regex = Regex::new(r"\((\p{Alphabetic}[\w.]*)\)").unwrap();
+    static ref NODE_NAME: Regex = Regex::new(r"^\p{Alphabetic}\w*$").unwrap();
     static ref COORD_RELATIVE: Regex = Regex::new(r"\+\+\((-?[\d.]+)\s*,\s*(-?[\d.]+)\)").unwrap();
     // Polar coordinate with optional unit suffix (e.g., 45:1cm, 30:2.5pt)
     static ref COORD_POLAR: Regex = Regex::new(r"\((-?[\d.]+):(-?[\d.]+)([a-zA-Z]*)\)").unwrap();
@@ -476,6 +477,40 @@ fn find_matching(s: &str, open: char, close: char) -> Option<usize> {
     None
 }
 
+/// Find the byte index of the matching closing `}`, ignoring odd-backslash-escaped braces.
+fn find_matching_brace(s: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_escaped_at(chars: &[char], idx: usize) -> bool {
+    let mut backslashes = 0usize;
+    let mut i = idx;
+    while i > 0 && chars[i - 1] == '\\' {
+        backslashes += 1;
+        i -= 1;
+    }
+    backslashes % 2 == 1
+}
+
 /// Find the end of a calc expression ($...$)
 /// Returns the position of the closing '$' (before the final ')')
 fn find_calc_end(s: &str) -> Option<usize> {
@@ -598,7 +633,7 @@ fn tokenize_path(input: &str) -> Vec<PathToken> {
 
             // Parse {text}
             if rest.starts_with('{') {
-                if let Some(end) = find_matching(rest, '{', '}') {
+                if let Some(end) = find_matching_brace(rest) {
                     text = rest[1..end].to_string();
                     rest = &rest[end + 1..];
                 }
@@ -1331,55 +1366,69 @@ fn parse_path(input: &str) -> Vec<PathSegment> {
 /// Parse a TikZ node command
 fn parse_node(input: &str) -> Option<TikZNode> {
     // Match \node[options](name) at (position) {text};
-    let input = input.trim().trim_end_matches(';');
+    let mut rest = input.trim().trim_end_matches(';');
+    rest = rest.strip_prefix(r"\node").unwrap_or(rest).trim_start();
 
     let mut options = DrawOptions::default();
     let mut name = None;
     let mut position = None;
     let mut text = String::new();
 
-    // Parse options [...]
-    if let Some(opt_start) = input.find('[') {
-        if let Some(opt_end) = input[opt_start..].find(']') {
-            let opt_str = &input[opt_start..opt_start + opt_end + 1];
-            options = DrawOptions::parse(opt_str);
-        }
-    }
-
-    // Parse name (...)
-    let name_pattern = Regex::new(r"\(([a-zA-Z][\w]*)\)").ok()?;
-    if let Some(caps) = name_pattern.captures(input) {
-        name = Some(caps.get(1)?.as_str().to_string());
-    }
-
-    // Parse "at (x,y)" or "at ($...$)"
-    if let Some(at_pos) = input.find(" at ") {
-        let after_at = &input[at_pos + 4..].trim();
-
-        // Check for calc expression
-        if after_at.starts_with("($") {
-            // Find the end of calc expression
-            if let Some(end) = find_calc_end(after_at) {
-                let coord_str = &after_at[..end + 2];
-                if let Some(coord) = Coordinate::parse(coord_str) {
-                    position = Some(coord);
-                }
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        if rest.starts_with('[') {
+            if let Some(end) = find_matching(rest, '[', ']') {
+                options = DrawOptions::parse(&rest[..end + 1]);
+                rest = &rest[end + 1..];
+            } else {
+                break;
             }
-        } else if after_at.starts_with('(') {
-            // Regular coordinate - find matching paren
-            if let Some(end) = find_matching(after_at, '(', ')') {
-                let coord_str = &after_at[..end + 1];
-                if let Some(coord) = Coordinate::parse(coord_str) {
-                    position = Some(coord);
+        } else if rest.starts_with("at")
+            && !rest[2..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+        {
+            let after_at = rest[2..].trim_start();
+            if after_at.starts_with("($") {
+                if let Some(end) = find_calc_end(after_at) {
+                    let coord_str = &after_at[..end + 2];
+                    if let Some(coord) = Coordinate::parse(coord_str) {
+                        position = Some(coord);
+                    }
+                    rest = &after_at[end + 2..];
+                } else {
+                    break;
                 }
+            } else if after_at.starts_with('(') {
+                if let Some(end) = find_matching(after_at, '(', ')') {
+                    let coord_str = &after_at[..end + 1];
+                    if let Some(coord) = Coordinate::parse(coord_str) {
+                        position = Some(coord);
+                    }
+                    rest = &after_at[end + 1..];
+                } else {
+                    break;
+                }
+            } else {
+                rest = after_at;
             }
-        }
-    }
-
-    // Parse {text}
-    if let Some(text_start) = input.find('{') {
-        if let Some(text_end) = input[text_start..].rfind('}') {
-            text = input[text_start + 1..text_start + text_end].to_string();
+        } else if rest.starts_with('(') {
+            if let Some(end) = find_matching(rest, '(', ')') {
+                let inner = rest[1..end].trim();
+                if name.is_none() && NODE_NAME.is_match(inner) {
+                    name = Some(inner.to_string());
+                }
+                rest = &rest[end + 1..];
+            } else {
+                break;
+            }
+        } else if rest.starts_with('{') {
+            if let Some(end) = find_matching_brace(rest).or_else(|| rest.rfind('}')) {
+                text = rest[1..end].to_string();
+            }
+            break;
+        } else if let Some((next_idx, _)) = rest.char_indices().nth(1) {
+            rest = &rest[next_idx..];
+        } else {
+            break;
         }
     }
 
@@ -1444,8 +1493,8 @@ fn split_tikz_commands(input: &str) -> Vec<String> {
     while i < chars.len() {
         let c = chars[i];
 
-        // Handle comments
-        if c == '%' && !in_comment {
+        // Handle comments (skipping escaped `\%`)
+        if c == '%' && !in_comment && !is_escaped_at(&chars, i) {
             in_comment = true;
             i += 1;
             continue;
@@ -1459,12 +1508,12 @@ fn split_tikz_commands(input: &str) -> Vec<String> {
         }
 
         match c {
-            '{' => {
+            '{' if !is_escaped_at(&chars, i) => {
                 brace_depth += 1;
                 current.push(c);
                 just_closed_block = false;
             }
-            '}' => {
+            '}' if !is_escaped_at(&chars, i) => {
                 brace_depth = brace_depth.saturating_sub(1);
                 current.push(c);
 
@@ -1941,6 +1990,16 @@ fn map_tikz_position_to_cetz_anchor(tikz_pos: &str) -> &'static str {
     }
 }
 
+/// Convert a TikZ node label (which may contain LaTeX prose, math, or mixed
+/// content) into Typst markup safe inside CeTZ's `content(..., [...])`.
+fn convert_tikz_label_to_typst(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    let converted = crate::core::latex2typst::LatexConverter::convert_inline_latex_fragment(raw);
+    crate::core::latex2typst::context::escape_unmatched_content_brackets(&converted)
+}
+
 /// Convert a node command with specific indent level
 fn convert_node_command_with_indent(output: &mut String, node: &TikZNode, indent_level: usize) {
     let indent = "  ".repeat(indent_level);
@@ -1956,9 +2015,7 @@ fn convert_node_command_with_indent(output: &mut String, node: &TikZNode, indent
             .unwrap_or_else(|| "(0, 0)".to_string())
     };
 
-    // In Typst content blocks [...], $...$ is math mode - don't escape it
-    // Only escape # which has special meaning in Typst
-    let text = node.text.replace("#", "\\#");
+    let text = convert_tikz_label_to_typst(&node.text);
 
     // A `\node[draw, ...]` draws a border: emit the shape (named, so references
     // resolve) with the label on top, or only the letters remain (issue #39).
@@ -2265,8 +2322,7 @@ fn convert_draw_command_impl(
 
             PathSegment::Node { text, anchor } => {
                 let pos = current_pos.to_cetz();
-                // In Typst content blocks [...], $...$ is math mode - don't escape it
-                let escaped_text = text.replace('#', "\\#");
+                let escaped_text = convert_tikz_label_to_typst(text);
 
                 if let Some(ref anch) = anchor {
                     // Apply TikZ to CeTZ anchor mapping
@@ -4142,6 +4198,279 @@ canvas({
             back_cetz.contains("rect"),
             "TikZ->CeTZ roundtrip failed: {}",
             back_cetz
+        );
+    }
+
+    #[test]
+    fn test_tikz_node_labels_translate_issue_62_and_math() {
+        // Exact Issue #62 repro: inline path node with display fraction and partials.
+        let tikz = r"\begin{tikzpicture}
+\draw[->] (z) -- node[above left] {$\dfrac{\partial z}{\partial x}$} (x);
+\end{tikzpicture}";
+        let cetz = convert_tikz_to_cetz(tikz);
+        assert!(
+            cetz.contains("[$display(frac(partial z, partial x))$]")
+                && cetz.contains("anchor: \"east\""),
+            "expected Typst math and CeTZ anchor, got:\n{cetz}"
+        );
+        assert!(
+            !cetz.contains(r"\dfrac") && !cetz.contains(r"\partial"),
+            "raw LaTeX math must not remain in:\n{cetz}"
+        );
+
+        // Standalone \node pure math forms.
+        let math_tikz = r"\begin{tikzpicture}
+  \node at (0,0) {$S$};
+  \node at (1,0) {$\alpha \to \beta$};
+  \node at (2,0) {\(\frac{a}{b}\)};
+  \node at (3,0) {$[0, 1)$};
+  \node at (4,0) {$\left\{ x \right.$};
+\end{tikzpicture}";
+        let math_cetz = convert_tikz_to_cetz(math_tikz);
+        assert!(math_cetz.contains("content((0, 0), [$S$])"), "{math_cetz}");
+        assert!(
+            math_cetz.contains("[$alpha -> beta$]"),
+            "arrows/Greek math should convert: {math_cetz}"
+        );
+        assert!(
+            math_cetz.contains("[$a/b$]"),
+            "\\(\\) math should convert: {math_cetz}"
+        );
+        assert!(
+            math_cetz.contains("[$[0, 1)$]"),
+            "brackets inside math must stay unescaped: {math_cetz}"
+        );
+        assert!(
+            !math_cetz.contains(r"\alpha") && !math_cetz.contains(r"\frac"),
+            "raw LaTeX commands leaked in: {math_cetz}"
+        );
+    }
+
+    #[test]
+    fn test_tikz_node_labels_handle_text_escapes_and_mixed_content() {
+        let tikz = r"\begin{tikzpicture}
+  \node at (0,0) {50\% of \textbf{items}};
+  \node at (1,0) {A \& B};
+  \node at (2,0) {email@example.com};
+  \node at (3,0) {Item \#1};
+  \node at (4,0) {a [0, 1) b};
+  \node at (5,0) {foo]bar};
+  \node at (6,0) {Value $x = 1$};
+  \node (p) at (1,2) {Point $(x)$ and [0, 1) at (9,9)};
+  \node (empty) at (7,0) {};
+\end{tikzpicture}";
+        let cetz = convert_tikz_to_cetz(tikz);
+        assert!(
+            cetz.contains("content((0, 0), [50% of *items*])"),
+            "percent & bold text should translate cleanly: {cetz}"
+        );
+        assert!(cetz.contains("content((1, 0), [A & B])"), "{cetz}");
+        assert!(
+            cetz.contains(r"content((2, 0), [email\@example.com])"),
+            "{cetz}"
+        );
+        assert!(cetz.contains(r"content((3, 0), [Item \#1])"), "{cetz}");
+        assert!(
+            cetz.contains(r"content((4, 0), [a \[0, 1) b])"),
+            "unmatched `[` in prose must be escaped: {cetz}"
+        );
+        assert!(
+            cetz.contains(r"content((5, 0), [foo\]bar])"),
+            "unmatched `]` in prose must be escaped: {cetz}"
+        );
+        assert!(cetz.contains("content((6, 0), [Value $x = 1$])"), "{cetz}");
+        assert!(
+            cetz.contains("content((1, 2), [Point $(x)$ and \\[0, 1) at (9,9)], name: \"p\")"),
+            "label text must not pollute node name/position: {cetz}"
+        );
+        assert!(
+            cetz.contains("content((7, 0), [], name: \"empty\")"),
+            "{cetz}"
+        );
+    }
+
+    #[test]
+    fn test_tikz_nested_tikzpicture_in_label_does_not_recurse() {
+        let tikz = r"\begin{tikzpicture}
+  \node at (0,0) {\begin{tikzpicture}\node {inner};\end{tikzpicture}};
+\end{tikzpicture}";
+        let cetz = convert_tikz_to_cetz(tikz);
+        assert!(cetz.contains("content((0, 0), ["), "{cetz}");
+    }
+
+    #[test]
+    fn test_tikz_unicode_node_names_and_comment_sequences_in_labels() {
+        let tikz = r"\begin{tikzpicture}
+  \node (café) at (1,0) {Label};
+  \draw (café) -- (0,0);
+  \node (élan) at (2,0) {É};
+  \draw (élan) -- (café);
+  \node at (0,1) {A // B};
+  \node at (1,1) {A /// B};
+  \node at (2,1) {A /* B};
+\end{tikzpicture}";
+        let cetz = convert_tikz_to_cetz(tikz);
+        assert!(
+            cetz.contains("content((1, 0), [Label], name: \"café\")"),
+            "Unicode node name `café` should be preserved:\n{cetz}"
+        );
+        assert!(
+            cetz.contains("line(\"café\", (0, 0))"),
+            "edge referencing Unicode node name `café` should stay symbolic:\n{cetz}"
+        );
+        assert!(
+            cetz.contains("content((2, 0), [É], name: \"élan\")")
+                && cetz.contains("line(\"élan\", \"café\")"),
+            "Unicode node names `élan` / `café` should work end-to-end:\n{cetz}"
+        );
+        assert!(
+            cetz.contains(r"content((0, 1), [A /\/ B])"),
+            "`//` in node label must be escaped so Typst does not start a comment:\n{cetz}"
+        );
+        assert!(
+            cetz.contains(r"content((1, 1), [A /\/\/ B])"),
+            "`///` in node label must be escaped cleanly:\n{cetz}"
+        );
+        assert!(
+            cetz.contains(r"content((2, 1), [A /\* B])"),
+            "`/*` in node label must be escaped cleanly:\n{cetz}"
+        );
+    }
+
+    #[test]
+    fn test_tikz_texttt_preserves_square_brackets_in_labels() {
+        let tikz = r"\begin{tikzpicture}
+  \node at (0,0) {\texttt{http://example.org [a]}};
+  \node at (1,0) {\texttt{a{b} [x]}};
+  \node at (2,0) {\texttt{a\{b\} [x]}};
+  \node at (3,0) {\texttt{a{}b}};
+\end{tikzpicture}";
+        let cetz = convert_tikz_to_cetz(tikz);
+        assert!(
+            cetz.contains("content((0, 0), [`http://example.org [a]`])"),
+            "brackets inside \\texttt must survive in TikZ labels:\n{cetz}"
+        );
+        assert!(
+            cetz.contains("content((1, 0), [`ab [x]`])"),
+            "TeX grouping braces inside \\texttt must strip while [x] stays:\n{cetz}"
+        );
+        assert!(
+            cetz.contains("content((2, 0), [`a{b} [x]`])"),
+            "escaped braces inside \\texttt must unescape cleanly:\n{cetz}"
+        );
+        assert!(
+            cetz.contains("content((3, 0), [`ab`])"),
+            "empty group braces inside \\texttt must strip cleanly:\n{cetz}"
+        );
+    }
+
+    #[test]
+    fn test_tikz_preserves_http_urls_while_escaping_non_url_slashes() {
+        let tikz = r"\begin{tikzpicture}
+  \node at (0,0) {https://example.org/path};
+  \node at (1,0) {A // B};
+  \node at (2,0) {ftp://example.org};
+  \node at (3,0) {https://example.org // note};
+  \node at (4,0) {https://example.org/(a)//b};
+  \node at (5,0) {(https://example.org/(a))//b};
+\end{tikzpicture}";
+        let cetz = convert_tikz_to_cetz(tikz);
+        assert!(
+            cetz.contains("content((0, 0), [https://example.org/path])"),
+            "http/https URLs must keep // so Typst links remain clickable:\n{cetz}"
+        );
+        assert!(
+            cetz.contains(r"content((1, 0), [A /\/ B])"),
+            "plain // must still escape:\n{cetz}"
+        );
+        assert!(
+            cetz.contains(r"content((2, 0), [ftp:/\/example.org])"),
+            "non-http/https schemes must still escape //:\n{cetz}"
+        );
+        assert!(
+            cetz.contains(r"content((3, 0), [https://example.org /\/ note])"),
+            "spaced // after URL must still escape:\n{cetz}"
+        );
+        assert!(
+            cetz.contains("content((4, 0), [https://example.org/(a)//b])"),
+            "URLs with paired parens must stay intact:\n{cetz}"
+        );
+        assert!(
+            cetz.contains(r"content((5, 0), [(https://example.org/(a))/\/b])"),
+            "outer unmatched closing paren ends URL before //:\n{cetz}"
+        );
+    }
+
+    #[test]
+    fn test_tikz_urls_keep_at_star_and_special_chars_unescaped() {
+        let tikz = r"\begin{tikzpicture}
+  \node at (0,0) {https://www.youtube.com/@creator};
+  \node (a) at (0,1) {A};
+  \node (b) at (2,1) {B};
+  \draw (a) -- node {https://example.org/a*b} (b);
+  \draw (a) -- node[above] {https://www.youtube.com/@creator} (b);
+  \node at (1,0) {https://example.org/a\_b\#sec\$1};
+  \node at (2,0) {See https://www.youtube.com/@creator and jane@example.com and a*b};
+  \node at (3,0) {https://example.org/price\$1 [0, 1)};
+\end{tikzpicture}";
+        let cetz = convert_tikz_to_cetz(tikz);
+        assert!(
+            cetz.contains("content((0, 0), [https://www.youtube.com/@creator])"),
+            "node URL with @ should stay unescaped:\n{cetz}"
+        );
+        assert!(
+            cetz.contains("content(\"a\", [https://example.org/a*b])"),
+            "path node URL with * should stay unescaped:\n{cetz}"
+        );
+        assert!(
+            cetz.contains("content(\"a\", [https://www.youtube.com/@creator], anchor: \"south\")"),
+            "path node URL with @ should stay unescaped:\n{cetz}"
+        );
+        assert!(
+            cetz.contains("content((1, 0), [https://example.org/a_b#sec$1])"),
+            "URL with escaped _, #, $ should stay unescaped:\n{cetz}"
+        );
+        assert!(
+            cetz.contains(
+                r"content((2, 0), [See https://www.youtube.com/@creator and jane\@example.com and a\*b])"
+            ),
+            "text after URL must return to escaping @ and *:\n{cetz}"
+        );
+        assert!(
+            cetz.contains(r"content((3, 0), [https://example.org/price$1 \[0, 1)])"),
+            "$ inside URL must not swallow unmatched bracket escaping:\n{cetz}"
+        );
+    }
+
+    #[test]
+    fn test_tikz_formatted_urls_do_not_absorb_closing_delimiters() {
+        let tikz = r"\begin{tikzpicture}
+  \node at (0,0) {\textbf{https://example.org/path}};
+  \node at (1,0) {\emph{https://example.org/path}};
+  \node at (2,0) {\textbf{https://example.org/path [0, 1)}};
+  \node at (3,0) {\textbf{https://example.org/path[0}};
+  \node at (4,0) {\textbf{https://example.org/path[a]}};
+\end{tikzpicture}";
+        let cetz = convert_tikz_to_cetz(tikz);
+        assert!(
+            cetz.contains("content((0, 0), [#strong[https://example.org/path];])"),
+            "bold TikZ URL should terminate cleanly:\n{cetz}"
+        );
+        assert!(
+            cetz.contains("content((1, 0), [#emph[https://example.org/path];])"),
+            "emph TikZ URL should terminate cleanly:\n{cetz}"
+        );
+        assert!(
+            cetz.contains(r"content((2, 0), [*https://example.org/path \[0, 1)*])"),
+            "bold TikZ URL followed by spaced text keeps shorthand and escapes unmatched bracket:\n{cetz}"
+        );
+        assert!(
+            cetz.contains(r"content((3, 0), [#strong[https://example.org/path\[0];])"),
+            "bold TikZ URL with unclosed bracket inside URL escapes it inside #strong[...]:\n{cetz}"
+        );
+        assert!(
+            cetz.contains("content((4, 0), [#strong[https://example.org/path[a]];])"),
+            "bold TikZ URL with balanced brackets keeps them intact inside #strong[...]:\n{cetz}"
         );
     }
 }

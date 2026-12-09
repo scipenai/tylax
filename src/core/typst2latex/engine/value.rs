@@ -1979,6 +1979,27 @@ fn unpack_container_children(fields: &IndexMap<String, Value>) -> Option<Vec<Con
 }
 
 impl ContentNode {
+    pub(crate) fn smart_quote(double: bool) -> Self {
+        let mut fields = IndexMap::new();
+        fields.insert("double".to_string(), Value::Bool(double));
+        ContentNode::Element {
+            name: "smartquote".to_string(),
+            fields,
+        }
+    }
+
+    pub(crate) fn smart_quote_double(&self) -> Option<bool> {
+        match self {
+            ContentNode::Element { name, fields } if name == "smartquote" => {
+                match fields.get("double") {
+                    Some(Value::Bool(double)) => Some(*double),
+                    _ => Some(true),
+                }
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_heading(&self) -> bool {
         matches!(self, Self::Heading { .. })
             || matches!(self, Self::Element { name, .. } if name == "heading")
@@ -2633,6 +2654,13 @@ impl ContentNode {
                         None => String::new(),
                     };
                     format!("{} {}\n", prefix, body_str)
+                }
+            }
+            ContentNode::Element { name, .. } if name == "smartquote" => {
+                if self.smart_quote_double().unwrap_or(true) {
+                    "\"".to_string()
+                } else {
+                    "'".to_string()
                 }
             }
             ContentNode::Element { name, fields } => {

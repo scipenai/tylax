@@ -2274,7 +2274,8 @@ impl MiniEval {
             | ast::Expr::Label(_)
             | ast::Expr::Ref(_)
             | ast::Expr::Escape(_)
-            | ast::Expr::Shorthand(_) => self.eval_markup_element(expr),
+            | ast::Expr::Shorthand(_)
+            | ast::Expr::SmartQuote(_) => self.eval_markup_element(expr),
 
             // ================================================================
             // Module System (Import, Include)
@@ -2465,6 +2466,9 @@ impl MiniEval {
             )])),
             ast::Expr::Shorthand(sh) => Ok(Value::Content(vec![ContentNode::Text(
                 sh.get().to_string(),
+            )])),
+            ast::Expr::SmartQuote(quote) => Ok(Value::Content(vec![ContentNode::smart_quote(
+                quote.double(),
             )])),
             _ => unreachable!("eval_markup_element called with non-markup"),
         }
