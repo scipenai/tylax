@@ -953,11 +953,9 @@ pub fn convert_content_nodes_to_latex(nodes: &[ContentNode], ctx: &mut ConvertCo
                     .trim_end_matches(".yml")
                     .trim_end_matches(".yaml")
                     .trim_end_matches(".bib");
+                let bib_style = map_typst_bib_style(style.as_deref());
                 ctx.ensure_paragraph_break();
-                ctx.push_line(&format!(
-                    r"\bibliographystyle{{{}}}",
-                    style.clone().unwrap_or_else(|| "plain".to_string())
-                ));
+                ctx.push_line(&format!(r"\bibliographystyle{{{bib_style}}}"));
                 ctx.push_line(&format!(r"\bibliography{{{}}}", bib_name));
                 ctx.last_token = TokenType::Command;
             }
@@ -3052,10 +3050,25 @@ fn convert_label_to_latex(children: &[&SyntaxNode], ctx: &mut ConvertContext) {
     }
 }
 
+fn map_typst_bib_style(style: Option<&str>) -> String {
+    let raw = style
+        .map(|s| s.trim().trim_matches('"').trim_matches('\'').trim())
+        .filter(|s| !s.is_empty());
+    let Some(raw) = raw else {
+        return "plain".to_string();
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "ieee" | "institute-of-electrical-and-electronics-engineers" => "IEEEtran".to_string(),
+        "alphanumeric" => "alpha".to_string(),
+        "apa" | "american-psychological-association" => "apalike".to_string(),
+        _ => raw.to_string(),
+    }
+}
+
 fn convert_bibliography_to_latex(children: &[&SyntaxNode], ctx: &mut ConvertContext) {
     let args = FuncArgs::from_func_call(children);
     let mut bib_file = String::new();
-    let style = args.named_text("style").unwrap_or("plain").to_string();
+    let style = map_typst_bib_style(args.named_text("style"));
 
     if let Some(first_node) = args.first_node() {
         if first_node.kind() == SyntaxKind::Str {

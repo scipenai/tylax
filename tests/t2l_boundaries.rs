@@ -1,5 +1,8 @@
 //! Table column validation regressions.
-use tylax::{typst_to_latex, typst_to_latex_with_diagnostics, T2LOptions};
+use tylax::{
+    typst_file_to_latex_with_diagnostics, typst_file_to_latex_with_options, typst_to_latex,
+    typst_to_latex_with_diagnostics, T2LOptions,
+};
 
 fn diagnostics(source: &str) -> tylax::core::typst2latex::ConversionResult {
     typst_to_latex_with_diagnostics(source, &T2LOptions::default())
@@ -554,4 +557,104 @@ fn column_guard_ignores_raw_text_and_shadowed_functions() {
         assert!(result.output.contains("kept"));
         assert!(!result.output.contains("supported limit"));
     }
+}
+
+#[test]
+fn bibliography_style_maps_typst_builtin_styles_to_bibtex() {
+    let dir = std::env::temp_dir().join(format!(
+        "tylax-t2l-bib-style-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after epoch")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let bib_path = dir.join("refs.bib");
+    let src_path = dir.join("in.typ");
+    std::fs::write(
+        &bib_path,
+        "@article{smith2020, title={A Title}, author={Smith, J.}, year={2020}, journal={J}}\n",
+    )
+    .expect("write refs.bib");
+
+    let cases = [
+        (r#"#bibliography("refs.bib", style: "ieee")"#, "IEEEtran"),
+        (r#"#bibliography("refs.bib", style: "IEEE")"#, "IEEEtran"),
+        (
+            r#"#bibliography("refs.bib", style: "alphanumeric")"#,
+            "alpha",
+        ),
+        (r#"#bibliography("refs.bib", style: "apa")"#, "apalike"),
+        (r#"#bibliography("refs.bib", style: "unsrt")"#, "unsrt"),
+        (r#"#bibliography("refs.bib", style: plain)"#, "plain"),
+        (r#"#bibliography("refs.bib")"#, "plain"),
+    ];
+
+    for (bib_decl, expected_style) in cases {
+        let typst = format!(
+            "As shown previously @smith2020, this holds. See also @sec-one.\n\n= One <sec-one>\n\n{bib_decl}\n"
+        );
+        std::fs::write(&src_path, &typst).expect("write in.typ");
+
+        let opts_out = typst_file_to_latex_with_options(&typst, &src_path, &T2LOptions::default());
+        let diag_out =
+            typst_file_to_latex_with_diagnostics(&typst, &src_path, &T2LOptions::default()).output;
+        let expected_cmd = format!(r"\bibliographystyle{{{expected_style}}}");
+        assert!(
+            opts_out.contains(&expected_cmd) && opts_out.contains(r"\cite{smith2020}"),
+            "{bib_decl} opts_out:\n{opts_out}"
+        );
+        assert!(
+            diag_out.contains(&expected_cmd) && diag_out.contains(r"\cite{smith2020}"),
+            "{bib_decl} diag_out:\n{diag_out}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn cli_bibliography_ieee_style_uses_ieeetran_in_eval_and_no_eval() {
+    use std::process::Command;
+
+    let dir = std::env::temp_dir().join(format!(
+        "tylax-cli-bib-style-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after epoch")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let src_path = dir.join("in.typ");
+    std::fs::write(
+        dir.join("refs.bib"),
+        "@article{smith2020, title={A Title}, author={Smith, J.}, year={2020}, journal={J}}\n",
+    )
+    .expect("write refs.bib");
+    std::fs::write(
+        &src_path,
+        "As shown previously @smith2020, this holds. See also @sec-one.\n\n= One <sec-one>\n\n#bibliography(\"refs.bib\", style: \"ieee\")\n",
+    )
+    .expect("write in.typ");
+
+    for extra in [&[][..], &["--no-eval"][..]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_t2l"))
+            .arg(&src_path)
+            .args(["-d", "t2l", "-f"])
+            .args(extra)
+            .output()
+            .expect("run t2l");
+        assert!(out.status.success(), "extra={extra:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(r"\bibliographystyle{IEEEtran}")
+                && stdout.contains(r"\bibliography{refs}")
+                && stdout.contains(r"\cite{smith2020}")
+                && stdout.contains(r"\ref{sec-one}"),
+            "extra={extra:?} got:\n{stdout}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
