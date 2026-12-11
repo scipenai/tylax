@@ -665,3 +665,11 @@ fn formatted_urls_do_not_absorb_closing_strong_or_emph_delimiters() {
     assert!(!doc.contains("https://example.org/path*"), "{doc}");
     assert!(!doc.contains("https://example.org/path_"), "{doc}");
 }
+
+#[test]
+fn texttt_drops_space_after_command_words() {
+    let out = latex_document_to_typst(
+        "\\begin{document}\\texttt{\\textbackslash n} and \\texttt{\\~{}/.bashrc}.\\end{document}",
+    );
+    assert!(out.contains("`\\n` and `~/.bashrc`."), "{out}");
+}

@@ -282,6 +282,8 @@ fn unescape_texttt_command(cmd_text: &str) -> Option<&'static str> {
         r"\$" => Some("$"),
         r"\&" => Some("&"),
         r"\ " => Some(" "),
+        r"\~" => Some("~"),
+        r"\^" => Some("^"),
         r"\textbackslash" => Some(r"\"),
         r"\textasciitilde" => Some("~"),
         r"\textasciicircum" => Some("^"),
@@ -293,10 +295,14 @@ fn unescape_texttt_command(cmd_text: &str) -> Option<&'static str> {
 /// literal brackets `[...]` and unescaping `\{` / `\}` / etc.
 pub(crate) fn extract_texttt_content(node: &SyntaxNode) -> String {
     let mut content = String::new();
+    // LaTeX drops the spaces after a command word such as `\textbackslash`.
+    let mut after_word = false;
     for child in node.children_with_tokens() {
+        let skip_space = std::mem::take(&mut after_word);
         match child {
             SyntaxElement::Token(t) => match t.kind() {
                 SyntaxKind::TokenLBrace | SyntaxKind::TokenRBrace => continue,
+                SyntaxKind::TokenWhiteSpace if skip_space => continue,
                 SyntaxKind::TokenCommandSym => {
                     if let Some(unescaped) = unescape_texttt_command(t.text()) {
                         content.push_str(unescaped);
@@ -314,6 +320,8 @@ pub(crate) fn extract_texttt_content(node: &SyntaxNode) -> String {
                     {
                         if let Some(unescaped) = unescape_texttt_command(&cmd_name) {
                             content.push_str(unescaped);
+                            after_word =
+                                cmd_name[1..].starts_with(|c: char| c.is_ascii_alphabetic());
                             continue;
                         }
                     }
