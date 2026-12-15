@@ -559,14 +559,16 @@ pub fn convert_caption_text(text: &str) -> String {
                         .as_deref()
                         .map(convert_caption_text)
                         .unwrap_or_default();
-                    super::context::emit_typst_strong(&inner, &mut result);
+                    let after: String = chars.clone().take(16).collect();
+                    super::context::emit_typst_strong(&inner, &mut result, &after);
                 }
                 "textit" | "it" | "emph" => {
                     let inner = arg_content
                         .as_deref()
                         .map(convert_caption_text)
                         .unwrap_or_default();
-                    super::context::emit_typst_emph(&inner, &mut result);
+                    let after: String = chars.clone().take(16).collect();
+                    super::context::emit_typst_emph(&inner, &mut result, &after);
                 }
                 "texttt" => {
                     result.push('`');
@@ -641,4 +643,305 @@ pub fn convert_caption_text(text: &str) -> String {
     }
 
     result
+}
+
+// =============================================================================
+// Boundary Lookahead
+// =============================================================================
+
+/// Whether Typst's lexer treats `ch` as a word character for the shorthand
+/// `*...*` / `_..._` delimiter rule. Typst excludes Han, Hiragana, Katakana and
+/// Hangul from its word test even though they are alphanumeric.
+pub fn is_typst_markup_word(ch: char) -> bool {
+    use unicode_script::{Script, UnicodeScript};
+    ch.is_alphanumeric()
+        && !matches!(
+            ch.script(),
+            Script::Han | Script::Hiragana | Script::Katakana | Script::Hangul
+        )
+}
+
+/// Whether the emitted text starting with `next` would continue a Typst
+/// embedded call expression (`#ref(...)`, `#strong[...]`, ...): field access,
+/// call, or another content argument.
+pub fn embedded_call_needs_terminator(next: &str) -> bool {
+    let mut chars = next.chars();
+    match chars.next() {
+        Some('(' | '[') => true,
+        Some('.') => chars
+            .next()
+            .is_some_and(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '(' | '[')),
+        _ => false,
+    }
+}
+
+/// A conservative prediction of the first `max_chars` Typst characters emitted
+/// after `node`. It walks following siblings (and enclosing wrappers such as a
+/// script attachment), unwraps brace groups, skips TeX comments, and knows the
+/// leading output of commands that produce plain text or markup wrappers.
+/// Any command whose output cannot be classified contributes a word character
+/// so callers choose the safe explicit form rather than risk a broken delimiter
+/// or reference target.
+pub fn next_emitted_chars_after(node: &SyntaxNode, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut current = node.clone();
+    loop {
+        let mut sibling = current.next_sibling_or_token();
+        while let Some(el) = sibling {
+            let parent_kind = syntax_element_parent(&el).map(|parent| parent.kind());
+            if !emit_element_chars(&el, parent_kind, max_chars, &mut out) {
+                return out;
+            }
+            if out.chars().count() >= max_chars {
+                return out;
+            }
+            sibling = el.next_sibling_or_token();
+        }
+        match current.parent() {
+            Some(parent) => current = parent,
+            None => return out,
+        }
+    }
+}
+
+fn syntax_element_parent(el: &SyntaxElement) -> Option<SyntaxNode> {
+    match el {
+        SyntaxElement::Node(node) => node.parent(),
+        SyntaxElement::Token(token) => token.parent(),
+    }
+}
+
+fn push_emitted_char(out: &mut String, ch: char, max_chars: usize) -> bool {
+    if out.chars().count() >= max_chars {
+        return false;
+    }
+    out.push(ch);
+    true
+}
+
+/// Append a conservative prediction of the characters emitted by `el`.
+/// Returns `false` only when the prediction hit `max_chars`, otherwise `true`
+/// so the caller can continue with following siblings.
+fn emit_element_chars(
+    el: &SyntaxElement,
+    parent_kind: Option<SyntaxKind>,
+    max_chars: usize,
+    out: &mut String,
+) -> bool {
+    let kind = el.kind();
+    match kind {
+        SyntaxKind::TokenComment
+        | SyntaxKind::ItemBlockComment
+        | SyntaxKind::TokenLBrace
+        | SyntaxKind::TokenRBrace => true,
+        SyntaxKind::ItemCurly
+        | SyntaxKind::ItemText
+        | SyntaxKind::ScopeRoot
+        | SyntaxKind::ClauseArgument
+        | SyntaxKind::ItemParen
+        | SyntaxKind::ItemBracket => {
+            if let SyntaxElement::Node(node) = el {
+                let skip_brackets = matches!(kind, SyntaxKind::ItemBracket);
+                for child in node.children_with_tokens() {
+                    if matches!(
+                        child.kind(),
+                        SyntaxKind::TokenLBrace | SyntaxKind::TokenRBrace
+                    ) || (skip_brackets
+                        && matches!(
+                            child.kind(),
+                            SyntaxKind::TokenLBracket | SyntaxKind::TokenRBracket
+                        ))
+                    {
+                        continue;
+                    }
+                    if !emit_element_chars(&child, Some(kind), max_chars, out) {
+                        return false;
+                    }
+                    if out.chars().count() >= max_chars {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        SyntaxKind::ItemAttachComponent => {
+            if let SyntaxElement::Node(node) = el {
+                for child in node.children_with_tokens() {
+                    if !emit_element_chars(&child, Some(kind), max_chars, out) {
+                        return false;
+                    }
+                    if out.chars().count() >= max_chars {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        SyntaxKind::ItemCmd => match el {
+            SyntaxElement::Node(node) => emit_command_prediction(node, max_chars, out),
+            SyntaxElement::Token(_) => true,
+        },
+        SyntaxKind::ItemFormula => push_emitted_char(out, '$', max_chars),
+        SyntaxKind::ItemEnv | SyntaxKind::ItemBegin | SyntaxKind::ItemEnd => {
+            push_emitted_char(out, '#', max_chars)
+        }
+        SyntaxKind::ItemLR | SyntaxKind::ClauseLR => push_emitted_char(out, '(', max_chars),
+        SyntaxKind::ItemNewLine => push_emitted_char(out, '\\', max_chars),
+        SyntaxKind::TokenWhiteSpace | SyntaxKind::TokenLineBreak => {
+            let ch = match el {
+                SyntaxElement::Node(_) => ' ',
+                SyntaxElement::Token(token) => token.text().chars().next().unwrap_or(' '),
+            };
+            push_emitted_char(out, ch, max_chars)
+        }
+        SyntaxKind::TokenWord => {
+            if let SyntaxElement::Token(token) = el {
+                for ch in token.text().chars() {
+                    if !push_emitted_char(out, ch, max_chars) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        SyntaxKind::TokenTilde => push_emitted_char(out, ' ', max_chars),
+        SyntaxKind::TokenUnderscore => {
+            let ch = if matches!(parent_kind, Some(SyntaxKind::ItemAttachComponent)) {
+                '_'
+            } else {
+                '\\'
+            };
+            push_emitted_char(out, ch, max_chars)
+        }
+        SyntaxKind::TokenCaret => {
+            let ch = if matches!(parent_kind, Some(SyntaxKind::ItemAttachComponent)) {
+                '^'
+            } else {
+                '\\'
+            };
+            push_emitted_char(out, ch, max_chars)
+        }
+        SyntaxKind::TokenHash | SyntaxKind::TokenAsterisk | SyntaxKind::TokenAtSign => {
+            push_emitted_char(out, '\\', max_chars)
+        }
+        SyntaxKind::TokenLBracket | SyntaxKind::TokenRBracket => {
+            push_emitted_char(out, '[', max_chars)
+        }
+        SyntaxKind::TokenDollar => push_emitted_char(out, '$', max_chars),
+        _ => match el {
+            SyntaxElement::Node(_) => push_emitted_char(out, 'a', max_chars),
+            SyntaxElement::Token(token) => {
+                if let Some(ch) = token.text().chars().next() {
+                    push_emitted_char(out, ch, max_chars)
+                } else {
+                    true
+                }
+            }
+        },
+    }
+}
+
+fn emit_command_prediction(node: &SyntaxNode, max_chars: usize, out: &mut String) -> bool {
+    let Some(cmd) = CmdItem::cast(node.clone()) else {
+        return push_emitted_char(out, 'a', max_chars);
+    };
+    let Some(name_token) = cmd.name_tok() else {
+        return push_emitted_char(out, 'a', max_chars);
+    };
+    let name = name_token.text().trim_start_matches('\\');
+    match name {
+        "textbf" | "bf" => push_emitted_char(out, '*', max_chars),
+        "textit" | "it" | "emph" => push_emitted_char(out, '_', max_chars),
+        "texttt" | "tt" => push_emitted_char(out, '`', max_chars),
+        "text" | "textrm" | "textup" | "textnormal" => {
+            if let Some(text) = required_clause_inner_text(&cmd, 0) {
+                for ch in text.chars() {
+                    if !push_emitted_char(out, ch, max_chars) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        "textsf" | "rm" | "sf" | "mbox" | "makebox" | "hbox" => {
+            if let Some(clause) = required_clause(&cmd, 0) {
+                for child in clause.children_with_tokens() {
+                    if matches!(
+                        child.kind(),
+                        SyntaxKind::TokenLBrace
+                            | SyntaxKind::TokenRBrace
+                            | SyntaxKind::TokenLBracket
+                            | SyntaxKind::TokenRBracket
+                    ) {
+                        continue;
+                    }
+                    if !emit_element_chars(&child, Some(clause.kind()), max_chars, out) {
+                        return false;
+                    }
+                    if out.chars().count() >= max_chars {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        "textsc" | "sc" | "underline" | "textsuperscript" | "textsubscript" | "url" | "href"
+        | "hyperref" | "includegraphics" | "footnote" | "footnotetext" | "footnotemark"
+        | "item" | "caption" | "subfloat" => push_emitted_char(out, '#', max_chars),
+        "par" | "newline" | "linebreak" | "noindent" | "indent" | "centering" | "hfill"
+        | "vfill" | "hspace" | "vspace" | "smallskip" | "medskip" | "bigskip" | "clearpage"
+        | "newpage" | "pagebreak" | "maketitle" | "tableofcontents" | "listoffigures"
+        | "listoftables" | "bibliography" | "bibliographystyle" | "addbibresource"
+        | "printbibliography" | "documentclass" | "usepackage" | "labelsep" => {
+            push_emitted_char(out, '\n', max_chars)
+        }
+        "label" => push_emitted_char(out, '<', max_chars),
+        "ref" | "autoref" | "cref" | "Cref" | "eqref" | "pageref" | "nameref" => {
+            push_emitted_char(out, '@', max_chars)
+        }
+        _ if name.contains("cite") => push_emitted_char(out, '@', max_chars),
+        _ if name.chars().all(|ch| !ch.is_alphabetic()) => {
+            let ch = name.chars().next().unwrap_or('\\');
+            match ch {
+                // Text accents (`\'e`, `` \`e ``, `\^e`, ...) emit a word character.
+                '\'' | '`' | '^' | '"' | '~' | '=' | '.' => push_emitted_char(out, 'a', max_chars),
+                '_' | '#' | '*' | '@' => push_emitted_char(out, '\\', max_chars),
+                _ => push_emitted_char(out, ch, max_chars),
+            }
+        }
+        _ => push_emitted_char(out, 'a', max_chars),
+    }
+}
+
+fn required_clause(cmd: &CmdItem, index: usize) -> Option<SyntaxNode> {
+    let mut required_count = 0;
+    for child in cmd.syntax().children() {
+        if child.kind() != SyntaxKind::ClauseArgument {
+            continue;
+        }
+        let is_bracket = child
+            .children()
+            .any(|nested| nested.kind() == SyntaxKind::ItemBracket)
+            || matches!(
+                child.first_token().map(|token| token.kind()),
+                Some(SyntaxKind::TokenLBracket)
+            );
+        if is_bracket {
+            continue;
+        }
+        if required_count == index {
+            return Some(child);
+        }
+        required_count += 1;
+    }
+    None
+}
+
+fn required_clause_inner_text(cmd: &CmdItem, index: usize) -> Option<String> {
+    let clause = required_clause(cmd, index)?;
+    let raw = clause.text().to_string();
+    let raw = raw.trim();
+    let raw = raw.strip_prefix('{').unwrap_or(raw);
+    let raw = raw.strip_suffix('}').unwrap_or(raw);
+    Some(raw.to_string())
 }
