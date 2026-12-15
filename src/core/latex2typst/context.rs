@@ -569,6 +569,11 @@ pub struct LatexConverter {
     pub(crate) siunitx_arg_collector: Option<PendingSiunitx>,
     /// A starred sectioning command whose title has not been reached yet.
     pub(crate) pending_section: Option<PendingSection>,
+    /// A bibliography command whose following `{...}` sibling argument must be discarded.
+    ///
+    /// MiTeX leaves the braces of `\bibliography{refs}` as a sibling element; without consuming
+    /// it the file name is emitted as body text even though the command itself is dropped.
+    pub(crate) discard_next_curly_arg: bool,
 
     /// Repairs the math cleanup applied to `_`/`^` attachments.
     pub(crate) attachment_repairs: AttachmentRepairs,
@@ -1883,6 +1888,7 @@ impl LatexConverter {
             citations: CitationSession::default(),
             siunitx_arg_collector: None,
             pending_section: None,
+            discard_next_curly_arg: false,
             attachment_repairs: AttachmentRepairs::default(),
             unpaired_delimiters: HashSet::new(),
             trailing_script: None,
@@ -1902,6 +1908,7 @@ impl LatexConverter {
             citations: CitationSession::default(),
             siunitx_arg_collector: None,
             pending_section: None,
+            discard_next_curly_arg: false,
             attachment_repairs: AttachmentRepairs::default(),
             unpaired_delimiters: HashSet::new(),
             trailing_script: None,
@@ -2077,6 +2084,7 @@ impl LatexConverter {
         self.citations = CitationSession::default();
         self.siunitx_arg_collector = None;
         self.pending_section = None;
+        self.discard_next_curly_arg = false;
         self.attachment_repairs.take();
         self.trailing_script = None;
         self.last_text_apostrophe = None;
@@ -2405,6 +2413,28 @@ impl LatexConverter {
         }
     }
 
+    /// Consume the curly sibling argument of a bibliography command whose argument was not
+    /// attached by MiTeX. Whitespace/comments between the command and `{...}` are transparent.
+    fn handle_pending_discard_curly_arg(&mut self, elem: &SyntaxElement) -> bool {
+        if !self.discard_next_curly_arg {
+            return false;
+        }
+        match elem.kind() {
+            SyntaxKind::TokenWhiteSpace
+            | SyntaxKind::TokenLineBreak
+            | SyntaxKind::TokenComment
+            | SyntaxKind::ItemBlockComment => true,
+            SyntaxKind::ItemCurly => {
+                self.discard_next_curly_arg = false;
+                true
+            }
+            _ => {
+                self.discard_next_curly_arg = false;
+                false
+            }
+        }
+    }
+
     fn handle_pending_citation(&mut self, elem: SyntaxElement, output: &mut String) -> bool {
         let Some(mut pending) = self.state.pending_citation.take() else {
             return false;
@@ -2626,7 +2656,8 @@ impl LatexConverter {
     fn visit_element_inner(&mut self, elem: SyntaxElement, output: &mut String) {
         use SyntaxKind::*;
 
-        if self.handle_pending_citation(elem.clone(), output)
+        if self.handle_pending_discard_curly_arg(&elem)
+            || self.handle_pending_citation(elem.clone(), output)
             || self.handle_pending_reference(elem.clone(), output)
             || self.handle_pending_section(elem.clone(), output)
             || self.handle_pending_siunitx(elem.clone(), output)
