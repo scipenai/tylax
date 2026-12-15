@@ -22,7 +22,9 @@ use super::context::{
     PendingReference, PendingSection, PendingSiunitx, SiunitxKind, SIZED_BAR_SENTINEL,
     SIZED_DOUBLE_BAR_SENTINEL,
 };
-use super::utils::{protect_top_level_comma, sanitize_label, to_roman_numeral};
+use super::utils::{
+    next_emitted_chars_after, protect_top_level_comma, sanitize_label, to_roman_numeral,
+};
 use super::{ConversionWarning, WarningKind};
 use crate::features::images::ImageAttributes;
 use crate::features::refs::{
@@ -923,7 +925,7 @@ pub fn convert_command(conv: &mut LatexConverter, elem: SyntaxElement, output: &
             }
             let title = conv.convert_required_arg(&cmd, 0).unwrap_or_default();
             output.push('\n');
-            super::context::emit_typst_emph(&title, output);
+            super::context::emit_typst_emph(&title, output, "");
             output.push('\n');
         }
 
@@ -969,12 +971,14 @@ pub fn convert_command(conv: &mut LatexConverter, elem: SyntaxElement, output: &
             }
         }
         "textbf" | "bf" => {
+            let after = next_emitted_chars_after(cmd.syntax(), 16);
             let content = conv.convert_required_arg(&cmd, 0).unwrap_or_default();
-            super::context::emit_typst_strong(&content, output);
+            super::context::emit_typst_strong(&content, output, &after);
         }
         "textit" | "it" | "emph" => {
+            let after = next_emitted_chars_after(cmd.syntax(), 16);
             let content = conv.convert_required_arg(&cmd, 0).unwrap_or_default();
-            super::context::emit_typst_emph(&content, output);
+            super::context::emit_typst_emph(&content, output, &after);
         }
         "texttt" | "tt" => {
             let content = conv
@@ -3894,7 +3898,7 @@ pub(super) fn emit_starred_section(pending: PendingSection, title: &str, output:
         }
         PendingSection::Subparagraph => {
             output.push('\n');
-            super::context::emit_typst_emph(title, output);
+            super::context::emit_typst_emph(title, output, "");
             output.push('\n');
         }
     }

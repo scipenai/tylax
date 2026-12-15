@@ -25,11 +25,11 @@ use super::engine::{ArgumentErrorType, EngineWarning};
 use super::{parse_latex, ConversionResult, ConversionWarning, WarningKind};
 
 use super::utils::{
-    brackets_balanced, clean_whitespace, convert_caption_text, ends_with_unescaped_backslash,
-    extract_arg_content, extract_arg_content_untrimmed, extract_arg_content_with_braces,
-    extract_curly_inner_content, extract_texttt_content, has_more_open_braces,
-    protect_top_level_comma, protect_zero_arg_commands, restore_protected_commands, sanitize_label,
-    scan_brackets, BracketScanner,
+    brackets_balanced, clean_whitespace, convert_caption_text, embedded_call_needs_terminator,
+    ends_with_unescaped_backslash, extract_arg_content, extract_arg_content_untrimmed,
+    extract_arg_content_with_braces, extract_curly_inner_content, extract_texttt_content,
+    has_more_open_braces, is_typst_markup_word, protect_top_level_comma, protect_zero_arg_commands,
+    restore_protected_commands, sanitize_label, scan_brackets, BracketScanner,
 };
 
 /// Marker for a `\big`-style vertical delimiter, paired during math cleanup.
@@ -1850,25 +1850,70 @@ pub(crate) fn escape_unmatched_content_brackets(s: &str) -> String {
     out
 }
 
-/// Emit Typst bold markup (`*...*`), switching to `#strong[...];` when
-/// `content` ends inside an active Typst auto-link so the closing `*` is
-/// not absorbed into the URL target.
-pub(crate) fn emit_typst_strong(content: &str, output: &mut String) {
-    if ProseUrlTracker::ends_in_url(content) {
+/// Whether a shorthand delimiter boundary is word-blocked. Typst turns a `*`/`_`
+/// into literal text only when both the preceding and following characters are
+/// alphanumeric word characters (excluding Han/Hiragana/Katakana/Hangul).
+fn shorthand_blocked_by_word(before: Option<char>, after: Option<char>) -> bool {
+    before.is_some_and(is_typst_markup_word) && after.is_some_and(is_typst_markup_word)
+}
+
+/// Whether `*...*` cannot be emitted as shorthand: either delimiter would be
+/// read as literal text, or a `/*` / `*/` sequence would be parsed as a comment
+/// or stray comment terminator.
+fn strong_shorthand_safe(before: Option<char>, content: &str, after: Option<char>) -> bool {
+    let first = content.chars().next();
+    let last = content.chars().next_back();
+    if [before, first, last, after].contains(&Some('/')) {
+        return false;
+    }
+    !shorthand_blocked_by_word(before, first) && !shorthand_blocked_by_word(last, after)
+}
+
+/// Whether `_..._` cannot be emitted as shorthand because either delimiter would
+/// be read as literal text inside a word.
+fn emph_shorthand_safe(before: Option<char>, content: &str, after: Option<char>) -> bool {
+    let first = content.chars().next();
+    let last = content.chars().next_back();
+    !shorthand_blocked_by_word(before, first) && !shorthand_blocked_by_word(last, after)
+}
+
+/// Emit Typst bold markup (`*...*`), switching to `#strong[...]` when shorthand
+/// cannot be represented (word-adjacent spans, adjacency to `/`, or content that
+/// ends inside an active Typst auto-link). The explicit form also receives `;`
+/// when the following markup would continue its embedded call expression.
+pub(crate) fn emit_typst_strong(content: &str, output: &mut String, after: &str) {
+    let ends_in_url = ProseUrlTracker::ends_in_url(content);
+    let after_char = after.chars().next();
+    let explicit =
+        ends_in_url || !strong_shorthand_safe(output.chars().next_back(), content, after_char);
+    if explicit {
         let safe = escape_unmatched_content_brackets(content);
-        let _ = write!(output, "#strong[{}];", safe);
+        if ends_in_url || embedded_call_needs_terminator(after) {
+            let _ = write!(output, "#strong[{}];", safe);
+        } else {
+            let _ = write!(output, "#strong[{}]", safe);
+        }
     } else {
         let _ = write!(output, "*{}*", content);
     }
 }
 
-/// Emit Typst emphasis markup (`_..._`), switching to `#emph[...];` when
-/// `content` ends inside an active Typst auto-link so the closing `_` is
-/// not absorbed into the URL target.
-pub(crate) fn emit_typst_emph(content: &str, output: &mut String) {
-    if ProseUrlTracker::ends_in_url(content) {
+/// Emit Typst emphasis markup (`_..._`), switching to `#emph[...]` when shorthand
+/// cannot be represented (word-adjacent spans or content that ends inside an
+/// active Typst auto-link). The explicit form also receives `;` when the following
+/// markup would continue its embedded call expression.
+pub(crate) fn emit_typst_emph(content: &str, output: &mut String, after: &str) {
+    let ends_in_url = ProseUrlTracker::ends_in_url(content);
+    let after_char = after.chars().next();
+    let explicit =
+        ends_in_url || !emph_shorthand_safe(output.chars().next_back(), content, after_char);
+    if explicit {
         let safe = escape_unmatched_content_brackets(content);
-        let _ = write!(output, "#emph[{}];", safe);
+        if ends_in_url || embedded_call_needs_terminator(after) {
+            let _ = write!(output, "#emph[{}];", safe);
+        } else {
+            let _ = write!(output, "#emph[{}]", safe);
+        }
     } else {
         let _ = write!(output, "_{}_", content);
     }

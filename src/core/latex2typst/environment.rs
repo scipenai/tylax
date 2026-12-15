@@ -1235,7 +1235,7 @@ fn convert_theorem(
     if use_italic_body {
         let mut body = String::new();
         conv.visit_env_content(node, &mut body);
-        super::context::emit_typst_emph(&body, output);
+        super::context::emit_typst_emph(&body, output, "");
     } else {
         conv.visit_env_content(node, output);
     }
