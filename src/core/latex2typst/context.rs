@@ -3149,14 +3149,14 @@ impl LatexConverter {
         converted
     }
 
-    /// Get a required argument from a command and convert it to Typst
+    /// Get a required argument from a command and convert it to Typst.
+    ///
+    /// Captions are ordinary document markup: convert the argument through the same visitor as
+    /// body text so references, citations and inline formatting keep their document semantics
+    /// (`\ref{eq:a}` was reduced to the literal `{eq:a}` by the small caption-only converter, and
+    /// `\cite{key}` to `{key}`). The result is still trimmed by `trim_converted_arg`.
     pub fn get_converted_required_arg(&mut self, cmd: &CmdItem, index: usize) -> Option<String> {
-        let raw_text = self.get_required_arg_with_braces(cmd, index)?;
-        if raw_text.contains('$') || raw_text.contains('\\') {
-            Some(convert_caption_text(&raw_text))
-        } else {
-            Some(raw_text)
-        }
+        self.convert_required_arg(cmd, index)
     }
 
     /// Get optional argument from an environment
