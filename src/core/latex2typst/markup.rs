@@ -1052,11 +1052,20 @@ pub fn convert_command(conv: &mut LatexConverter, elem: SyntaxElement, output: &
                     }
                     // A page reference renders as a bare number either way.
                     ReferenceType::Page => output.push_str(&reference_to_typst(&reference)),
-                    _ => {
-                        strip_trailing_ref_supplement(output);
-                        conv.prose_url.on_output_truncated(output, output.len());
-                        output.push_str(&reference_to_typst(&reference));
-                    }
+                    _ => match classify_trailing_ref_supplement(output) {
+                        Some((RefSupplement::FullWord, prefix_len)) => {
+                            output.truncate(prefix_len);
+                            conv.prose_url.on_output_truncated(output, output.len());
+                            output.push_str(&reference_to_typst(&reference));
+                        }
+                        // Keep an author's abbreviation ("Eq.", "Sec.", "Fig.")
+                        // and suppress Typst's full supplement, so the rendered
+                        // text stays "Eq. 1" instead of "Eq. Equation 1".
+                        Some((RefSupplement::Abbreviated, _)) => {
+                            output.push_str(&reference_to_typst_without_supplement(&reference));
+                        }
+                        None => output.push_str(&reference_to_typst(&reference)),
+                    },
                 }
             } else {
                 conv.state.pending_reference = Some(PendingReference { ref_type });
@@ -3833,30 +3842,54 @@ pub(super) fn emit_siunitx(conv: &LatexConverter, pending: &PendingSiunitx, outp
     }
 }
 
-/// Drop a capitalized supplement word (e.g. `Section `/`Table~`) sitting at the
-/// end of `output`, so a `@ref` that re-inserts it does not double it (issue #43).
-fn strip_trailing_ref_supplement(output: &mut String) {
-    const SUPPLEMENTS: &[&str] = &[
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefSupplement {
+    FullWord,
+    Abbreviated,
+}
+
+/// Classify an author-written supplement word sitting at the end of `output`.
+///
+/// `prefix_len` is where the word starts (after trimming trailing spaces), so a
+/// full word can be dropped before Typst re-inserts its own supplement. An
+/// abbreviation is kept and the caller suppresses Typst's supplement instead.
+fn classify_trailing_ref_supplement(output: &str) -> Option<(RefSupplement, usize)> {
+    const FULL_WORDS: &[&str] = &[
         "Section",
         "Subsection",
         "Subsubsection",
         "Chapter",
         "Table",
         "Figure",
+        "Equation",
+        "Equations",
         "Appendix",
         "Part",
     ];
+    const ABBREVIATIONS: &[&str] = &[
+        "Subsec.", "Secs.", "Sec.", "Figs.", "Fig.", "Tabs.", "Tab.", "Eqs.", "Eq.", "Chs.", "Ch.",
+        "Apps.", "App.",
+    ];
     let trimmed = output.trim_end_matches([' ', '\t', '~']);
-    for word in SUPPLEMENTS {
+    for word in FULL_WORDS {
         if let Some(prefix) = trimmed.strip_suffix(word) {
-            let boundary = prefix.is_empty()
-                || prefix.ends_with(|c: char| c.is_whitespace() || "~([{".contains(c));
-            if boundary {
-                output.truncate(prefix.len());
-                return;
+            if supplement_boundary(prefix) {
+                return Some((RefSupplement::FullWord, prefix.len()));
             }
         }
     }
+    for abbr in ABBREVIATIONS {
+        if let Some(prefix) = trimmed.strip_suffix(abbr) {
+            if supplement_boundary(prefix) {
+                return Some((RefSupplement::Abbreviated, prefix.len()));
+            }
+        }
+    }
+    None
+}
+
+fn supplement_boundary(prefix: &str) -> bool {
+    prefix.is_empty() || prefix.ends_with(|c: char| c.is_whitespace() || "~([{".contains(c))
 }
 
 /// `\section`'s Typst heading depth for a document class. report/book/memoir put
