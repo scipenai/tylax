@@ -17,16 +17,27 @@
 //! - `engine`: The macro expansion VM
 //! - `primitives`: Parsing for `\newcommand`, `\def`, etc.
 
+mod counters;
+mod db;
 #[allow(clippy::module_inception)]
 pub mod engine;
+mod expander;
 mod input;
 pub mod lexer;
+mod numbers;
+pub(crate) mod ops;
+mod page_runtime;
 pub mod primitives;
+mod registers;
 pub mod token;
 pub mod utils;
 
 pub use engine::{Engine, MacroDb, MacroDef};
 pub use lexer::{detokenize, tokenize, Lexer};
+pub(crate) use numbers::{
+    counter_spec, format_alph, format_fnsymbol, format_roman, is_twoside_document_class,
+    latex_section_level, CounterSyncKind,
+};
 pub use primitives::{parse_definitions, DefinitionKind};
 pub use token::{TexToken, TokenList};
 
@@ -168,6 +179,30 @@ pub fn expand_latex(input: &str) -> String {
 
     // Detokenize
     detokenize(&expanded)
+}
+
+/// Expanded result for the document converter when heading/float counters are synced.
+pub(crate) fn expand_latex_for_converter(input: &str, math_mode: bool) -> ops::ConverterExpansion {
+    let mut engine = if math_mode {
+        Engine::new_math_mode()
+    } else {
+        Engine::new()
+    };
+
+    let tokens = lexer::tokenize_marked(input);
+    let (expanded, ops) = if math_mode {
+        (engine.process(tokens), ops::ConverterOpTable::default())
+    } else {
+        engine.process_for_converter(tokens, ops::ConverterOpTable::new_for_input(input))
+    };
+    let warnings = engine.take_structured_warnings();
+    let source = detokenize(&expanded);
+
+    ops::ConverterExpansion {
+        source,
+        ops,
+        warnings,
+    }
 }
 
 /// Expand macros with full diagnostics

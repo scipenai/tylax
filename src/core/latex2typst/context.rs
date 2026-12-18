@@ -4,7 +4,7 @@
 
 use mitex_parser::syntax::{CmdItem, SyntaxElement, SyntaxKind, SyntaxNode};
 use mitex_parser::CommandSpec;
-use mitex_spec::CommandSpecItem;
+use mitex_spec::{ArgPattern, ArgShape, CmdShape, CommandSpecItem, GlobStr};
 use mitex_spec_gen::DEFAULT_SPEC;
 use rowan::ast::AstNode;
 use std::collections::{HashMap, HashSet};
@@ -21,15 +21,16 @@ use crate::features::refs::{
 use fxhash::FxHashMap;
 use lazy_static::lazy_static;
 
+use super::counter_sync::CounterSyncState;
 use super::engine::{ArgumentErrorType, EngineWarning};
 use super::{parse_latex, ConversionResult, ConversionWarning, WarningKind};
 
 use super::utils::{
     brackets_balanced, clean_whitespace, convert_caption_text, ends_with_unescaped_backslash,
     extract_arg_content, extract_arg_content_untrimmed, extract_arg_content_with_braces,
-    extract_curly_inner_content, extract_texttt_content, has_more_open_braces,
-    protect_top_level_comma, protect_zero_arg_commands, restore_protected_commands, sanitize_label,
-    scan_brackets, BracketScanner,
+    extract_curly_inner_content, has_more_open_braces, protect_top_level_comma,
+    protect_zero_arg_commands, restore_protected_commands, sanitize_label, scan_brackets,
+    BracketScanner,
 };
 
 /// Marker for a `\big`-style vertical delimiter, paired during math cleanup.
@@ -37,6 +38,38 @@ pub(crate) const SIZED_BAR_SENTINEL: &str = "\u{1f}";
 
 /// Internal marker for a double vertical delimiter introduced by `\big\|`.
 pub(crate) const SIZED_DOUBLE_BAR_SENTINEL: &str = "\u{1e}";
+
+/// Internal marker emitted for `\nonumber` / `\notag` so multi-row aligned
+/// math can suppress numbering on an individual row during emission.
+pub(crate) const NONUMBER_SENTINEL: &str = "\u{1c}";
+
+/// Internal marker preserving inner line breaks of nested `aligned`/`split`
+/// environments inside an outer alignment while splitting outer rows.
+pub(crate) const INNER_BREAK_SENTINEL: &str = "\u{1d}";
+
+/// Internal start marker for a per-row `\tag{...}` / `\tag*{...}` override.
+pub(crate) const TAG_START_SENTINEL: &str = "\u{1a}";
+
+/// Internal end marker for a per-row `\tag{...}` / `\tag*{...}` override.
+pub(crate) const TAG_END_SENTINEL: &str = "\u{1b}";
+
+/// Remove any internal tag sentinel spans (`\u{1a}...\u{1b}`) left outside
+/// handled display math row emitters.
+pub(crate) fn strip_math_tag_sentinels(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find(TAG_START_SENTINEL) {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + TAG_START_SENTINEL.len()..];
+        if let Some(end) = after_start.find(TAG_END_SENTINEL) {
+            rest = &after_start[end + TAG_END_SENTINEL.len()..];
+        } else {
+            rest = after_start;
+        }
+    }
+    out.push_str(rest);
+    out
+}
 
 // =============================================================================
 // LaTeX → Typst Conversion Options
@@ -118,9 +151,36 @@ impl Default for L2TOptions {
 /// Build the default style preamble for the given LaTeX document class.
 fn default_style_preamble(document_class: Option<&str>) -> String {
     match document_class.unwrap_or("article") {
-        "report" | "book" => "#set page(paper: \"a4\")\n\
+        "report" | "book" | "memoir" => "#set page(paper: \"a4\")\n\
              #set heading(numbering: \"1.1\")\n\
-             #set math.equation(numbering: \"(1)\")\n\n"
+             #set math.equation(numbering: n => {\n  \
+               let ch = counter(heading).get().at(0, default: 0)\n  \
+               let bare = if ch > 0 {\n    \
+                 let fmt = if type(heading.numbering) == str { heading.numbering } else { \"1\" }\n    \
+                 numbering(fmt, ch).trim(\".\", at: end) + \".\" + str(n)\n  \
+               } else {\n    \
+                 str(n)\n  \
+               }\n  \
+               [#(\"(\" + bare + \")\")#metadata((tylax-eq-bare: bare))]\n\
+             })\n\
+             #set figure(numbering: n => {\n  \
+               let ch = counter(heading).get().at(0, default: 0)\n  \
+               if ch > 0 {\n    \
+                 let fmt = if type(heading.numbering) == str { heading.numbering } else { \"1\" }\n    \
+                 numbering(fmt, ch).trim(\".\", at: end) + \".\" + str(n)\n  \
+               } else {\n    \
+                 numbering(\"1\", n)\n  \
+               }\n\
+             })\n\
+             #show heading.where(level: 1): it => {\n  \
+               if it.numbering != none {\n    \
+                 counter(math.equation).update(0)\n    \
+                 counter(figure.where(kind: image)).update(0)\n    \
+                 counter(figure.where(kind: table)).update(0)\n    \
+                 counter(footnote).update(0)\n  \
+               }\n  \
+               it\n\
+             }\n\n"
             .to_string(),
         "beamer" => "#import \"@preview/polylux:0.3.1\": *\n\
              #set page(paper: \"presentation-16-9\")\n\n"
@@ -184,6 +244,64 @@ lazy_static! {
         for (k, v) in TEX_COMMAND_SPEC.items() {
             commands.insert(k.to_string(), v.clone());
         }
+
+        commands.insert(
+            "tylaxop".to_string(),
+            CommandSpecItem::Cmd(CmdShape {
+                args: ArgShape::Right {
+                    pattern: ArgPattern::FixedLenTerm { len: 1 },
+                },
+                alias: None,
+            }),
+        );
+        commands.insert(
+            "footnote".to_string(),
+            CommandSpecItem::Cmd(CmdShape {
+                args: ArgShape::Right {
+                    pattern: ArgPattern::Glob {
+                        pattern: GlobStr::from("{,b}t"),
+                    },
+                },
+                alias: None,
+            }),
+        );
+        commands.insert(
+            "pagebreak".to_string(),
+            CommandSpecItem::Cmd(CmdShape {
+                args: ArgShape::Right {
+                    pattern: ArgPattern::Glob {
+                        pattern: GlobStr::from("{,b}"),
+                    },
+                },
+                alias: None,
+            }),
+        );
+        commands.insert(
+            "alignat".to_string(),
+            CommandSpecItem::Env(mitex_spec::EnvShape {
+                args: ArgPattern::FixedLenTerm { len: 1 },
+                ctx_feature: mitex_spec::ContextFeature::None,
+                alias: None,
+            }),
+        );
+        commands.insert(
+            "alignat*".to_string(),
+            CommandSpecItem::Env(mitex_spec::EnvShape {
+                args: ArgPattern::FixedLenTerm { len: 1 },
+                ctx_feature: mitex_spec::ContextFeature::None,
+                alias: None,
+            }),
+        );
+        commands.insert(
+            "alignedat".to_string(),
+            CommandSpecItem::Env(mitex_spec::EnvShape {
+                args: ArgPattern::Glob {
+                    pattern: GlobStr::from("{,b}t"),
+                },
+                ctx_feature: mitex_spec::ContextFeature::None,
+                alias: None,
+            }),
+        );
 
         CommandSpec::new(commands)
     };
@@ -595,6 +713,14 @@ pub struct LatexConverter {
     pub(crate) in_math_text_block: bool,
     /// Incremental Typst auto-linked URL state for `TokenSlash` in prose mode.
     pub(crate) prose_url: ProseUrlTracker,
+    /// Whether conversion is currently inside standalone math fragment mode (`convert_math`).
+    pub(crate) in_math_fragment: bool,
+    /// Pending `\tag*{...}` awaiting its braced argument because `mitex` tokenized `*` separately.
+    pub(crate) pending_tag_star: bool,
+    /// Collected Typst numbering expressions for per-row `\tag` / `\tag*` overrides.
+    pub(crate) pending_math_tags: Vec<String>,
+    /// Converter-side counter, list, theorem, and dynamic page synchronization state.
+    pub(crate) counter_sync: CounterSyncState,
 }
 
 /// A `ClauseArgument` is a *required* argument iff it does not carry an
@@ -611,7 +737,7 @@ pub struct LatexConverter {
 ///     We must reject this case, or downstream code mistakes `"["` for the
 ///     real required argument and the citation handler in `markup.rs` is
 ///     bypassed.
-fn is_required_clause(child: &SyntaxNode) -> bool {
+pub(crate) fn is_required_clause(child: &SyntaxNode) -> bool {
     child.kind() == SyntaxKind::ClauseArgument
         && !child
             .children()
@@ -626,7 +752,7 @@ fn is_required_clause(child: &SyntaxNode) -> bool {
 ///
 /// A trailing `\\` draws nothing in LaTeX, but its Typst `\` would escape the
 /// closing `$`: `$a\\$` gave `$a \$`.
-pub(super) fn strip_trailing_line_breaks(math: &str) -> &str {
+pub(crate) fn strip_trailing_line_breaks(math: &str) -> &str {
     let mut math = math.trim();
     while ends_with_unescaped_backslash(math) {
         math = math[..math.len() - 1].trim_end();
@@ -1875,7 +2001,7 @@ pub(crate) fn emit_typst_strong(content: &str, output: &mut String) {
 /// `content` ends inside an active Typst auto-link so the closing `_` is
 /// not absorbed into the URL target.
 pub(crate) fn emit_typst_emph(content: &str, output: &mut String) {
-    if ProseUrlTracker::ends_in_url(content) {
+    if ProseUrlTracker::ends_in_url(content) || content.contains("#metadata(") {
         let safe = escape_unmatched_content_brackets(content);
         let _ = write!(output, "#emph[{}];", safe);
     } else {
@@ -1898,6 +2024,10 @@ impl LatexConverter {
             last_text_apostrophe: None,
             in_math_text_block: false,
             prose_url: ProseUrlTracker::default(),
+            in_math_fragment: false,
+            pending_tag_star: false,
+            pending_math_tags: Vec::new(),
+            counter_sync: CounterSyncState::new(),
         }
     }
 
@@ -1917,6 +2047,10 @@ impl LatexConverter {
             last_text_apostrophe: None,
             in_math_text_block: false,
             prose_url: ProseUrlTracker::default(),
+            in_math_fragment: false,
+            pending_tag_star: false,
+            pending_math_tags: Vec::new(),
+            counter_sync: CounterSyncState::new(),
         }
     }
 
@@ -1964,18 +2098,19 @@ impl LatexConverter {
     /// Otherwise, returns the input unchanged.
     fn preprocess_expansion(&mut self, input: &str, math_mode: bool) -> String {
         if self.state.options.expand_macros {
-            let result =
-                crate::core::latex2typst::engine::expand_latex_with_warnings(input, math_mode);
+            let expansion =
+                crate::core::latex2typst::engine::expand_latex_for_converter(input, math_mode);
 
             // Convert structured engine warnings to conversion warnings (type-safe!)
-            for engine_warning in result.warnings {
+            for engine_warning in expansion.warnings {
                 let warning = Self::convert_engine_warning(&engine_warning);
                 // Keep legacy string warning for compatibility
                 self.state.warnings.push(engine_warning.message());
                 self.state.structured_warnings.push(warning);
             }
 
-            result.output
+            self.counter_sync.ops = expansion.ops;
+            expansion.source
         } else {
             input.to_string()
         }
@@ -2091,12 +2226,64 @@ impl LatexConverter {
         self.last_text_apostrophe = None;
         self.in_math_text_block = false;
         self.prose_url.clear();
+        self.in_math_fragment = false;
+        self.pending_tag_star = false;
+        self.pending_math_tags.clear();
+        self.counter_sync.reset();
+    }
+
+    fn collect_synthetic_ref_labels(&mut self) {
+        for raw_key in self.counter_sync.ops.iter_ref_anchor_keys() {
+            let trimmed = raw_key.trim();
+            if !trimmed.is_empty() {
+                self.counter_sync
+                    .synthetic_ref_labels
+                    .insert(sanitize_label(trimmed));
+            }
+        }
+    }
+
+    pub(crate) fn convert_fragment(&mut self, frag: super::engine::ops::FragmentId) -> String {
+        let frag_latex = self.counter_sync.ops.fragment(frag).to_string();
+        if frag_latex.is_empty() {
+            return String::new();
+        }
+        let previous_trailing_script = self.trailing_script.take();
+        let previous_text_apostrophe = self.last_text_apostrophe.take();
+        let mut output = String::with_capacity(frag_latex.len().max(32));
+        let restored = if matches!(self.state.mode, ConversionMode::Math) {
+            let wrapped = format!("${frag_latex}$");
+            let parsed = parse_latex(&wrapped, self.spec.clone());
+            let prev_unpaired = std::mem::replace(
+                &mut self.unpaired_delimiters,
+                super::delimiters::unpaired_delimiters(&parsed.tree),
+            );
+            if let Some(formula_node) = parsed
+                .tree
+                .children()
+                .find(|n| n.kind() == SyntaxKind::ItemFormula)
+            {
+                self.visit_node(&formula_node, &mut output);
+            } else {
+                self.visit_node(&parsed.tree, &mut output);
+            }
+            self.unpaired_delimiters = prev_unpaired;
+            parsed.restore_literals(output)
+        } else {
+            let parsed = parse_latex(&frag_latex, self.spec.clone());
+            self.visit_tree(&parsed.tree, &mut output);
+            parsed.restore_literals(output)
+        };
+        self.trailing_script = previous_trailing_script;
+        self.last_text_apostrophe = previous_text_apostrophe;
+        trim_converted_arg(&restored)
     }
 
     /// Convert a complete LaTeX document to Typst
     pub fn convert_document(&mut self, input: &str) -> String {
         // A reused converter must start each document identical to a fresh one.
         self.reset_conversion_state();
+        self.counter_sync.in_document_mode = true;
 
         // Shield verbatim and `\verb` first; lstlisting/minted stay for MiTeX.
         let verbatim = shield_verbatim_regions(input, true);
@@ -2114,6 +2301,7 @@ impl LatexConverter {
         // Optionally expand macros using the SOTA token-based engine
         // This correctly handles nested braces and complex macro arguments
         let expanded_input = self.preprocess_expansion(&protected_input, false);
+        self.collect_synthetic_ref_labels();
 
         // Parse with mitex-parser
         let parsed = parse_latex(&expanded_input, self.spec.clone());
@@ -2126,7 +2314,12 @@ impl LatexConverter {
         self.visit_tree(&parsed.tree, &mut output);
 
         // Pair the sized-delimiter sentinels only; full `postprocess_math` would corrupt prose.
-        let output = self.resolve_sized_delimiter_pairs(&output);
+        let output = strip_math_tag_sentinels(
+            &self
+                .resolve_sized_delimiter_pairs(&output)
+                .replace(NONUMBER_SENTINEL, "")
+                .replace(INNER_BREAK_SENTINEL, " \\ "),
+        );
 
         // Report the backend, then resolve the markers; both before `build_document`.
         self.finalize_bibliography_diagnostics();
@@ -2171,7 +2364,12 @@ impl LatexConverter {
         let mut output = String::with_capacity((protected_input.len() * 3 / 2).max(64));
         converter.visit_tree(&parsed.tree, &mut output);
 
-        let output = converter.resolve_sized_delimiter_pairs(&output);
+        let output = strip_math_tag_sentinels(
+            &converter
+                .resolve_sized_delimiter_pairs(&output)
+                .replace(NONUMBER_SENTINEL, "")
+                .replace(INNER_BREAK_SENTINEL, " \\ "),
+        );
         let output = converter.resolve_citations(&output);
         let cleaned = clean_whitespace(&output);
         let restored = parsed.restore_literals(cleaned);
@@ -2192,6 +2390,7 @@ impl LatexConverter {
     pub fn convert_math(&mut self, input: &str) -> String {
         // A math fragment has no bibliography, but the markers must still be resolved.
         self.reset_conversion_state();
+        self.in_math_fragment = true;
         self.state.mode = ConversionMode::Math;
         self.state.in_preamble = false;
 
@@ -2210,7 +2409,12 @@ impl LatexConverter {
         let output = self.resolve_citations(&output);
 
         // Post-process
-        let output = self.postprocess_math(output);
+        let output = strip_math_tag_sentinels(
+            &self
+                .postprocess_math(output)
+                .replace(NONUMBER_SENTINEL, "")
+                .replace(INNER_BREAK_SENTINEL, " \\ "),
+        );
         self.warn_attachment_repairs();
         verbatim
             .restorations
@@ -2519,6 +2723,7 @@ impl LatexConverter {
                     self.visit_elements(&body, &mut title);
                     self.trailing_script = None;
                     self.last_text_apostrophe = None;
+                    super::counter_sync::flush_pending_heading_counter_sync(self, output);
                     super::markup::emit_starred_section(pending, title.trim(), output);
                     return true;
                 }
@@ -2544,7 +2749,19 @@ impl LatexConverter {
             }
             SyntaxKind::ItemCurly => {
                 if let SyntaxElement::Node(node) = elem {
-                    super::markup::emit_pending_reference_from_curly(&node, pending, output);
+                    if self.counter_sync.in_document_mode && pending.ref_type == ReferenceType::Page
+                    {
+                        let label = sanitize_label(
+                            &crate::core::latex2typst::utils::extract_curly_inner_content(&node),
+                        );
+                        let _ = write!(
+                            output,
+                            "#_tylax_pageref({})",
+                            crate::features::refs::typst_label(&label)
+                        );
+                    } else {
+                        super::markup::emit_pending_reference_from_curly(&node, pending, output);
+                    }
                     return true;
                 }
                 self.state.pending_reference = Some(pending);
@@ -2625,6 +2842,94 @@ impl LatexConverter {
         }
     }
 
+    pub(crate) fn handle_pending_footnotetext(
+        &mut self,
+        elem: SyntaxElement,
+        output: &mut String,
+    ) -> bool {
+        let Some(mut pending) = self.counter_sync.pending_footnotetext.take() else {
+            return false;
+        };
+
+        match elem.kind() {
+            SyntaxKind::TokenWhiteSpace
+            | SyntaxKind::TokenLineBreak
+            | SyntaxKind::TokenComment
+            | SyntaxKind::ItemBlockComment => {
+                self.counter_sync.pending_footnotetext = Some(pending);
+                true
+            }
+            SyntaxKind::ItemBracket => {
+                if let SyntaxElement::Node(ref node) = elem {
+                    if !matches!(
+                        pending.spec,
+                        super::counter_sync::PendingFootnotetextSpec::ExplicitFragment(_)
+                    ) {
+                        pending.spec = super::counter_sync::PendingFootnotetextSpec::RawOptional {
+                            num: extract_arg_content(node).trim().to_string(),
+                            is_typst_content: false,
+                        };
+                    }
+                }
+                self.counter_sync.pending_footnotetext = Some(pending);
+                true
+            }
+            SyntaxKind::ClauseArgument
+                if elem.as_node().is_some_and(|node| {
+                    node.children()
+                        .any(|child| child.kind() == SyntaxKind::ItemBracket)
+                }) =>
+            {
+                if let SyntaxElement::Node(ref node) = elem {
+                    if !matches!(
+                        pending.spec,
+                        super::counter_sync::PendingFootnotetextSpec::ExplicitFragment(_)
+                    ) {
+                        pending.spec = super::counter_sync::PendingFootnotetextSpec::RawOptional {
+                            num: extract_arg_content(node).trim().to_string(),
+                            is_typst_content: false,
+                        };
+                    }
+                }
+                self.counter_sync.pending_footnotetext = Some(pending);
+                true
+            }
+            SyntaxKind::ItemCurly => {
+                if let SyntaxElement::Node(node) = elem {
+                    if self.counter_sync.footnote_depth > 0 {
+                        super::markup::emit_discarded_node_side_effects(self, &node, output);
+                        return true;
+                    }
+                    let body: Vec<SyntaxElement> = node
+                        .children_with_tokens()
+                        .filter(|child| {
+                            !matches!(
+                                child.kind(),
+                                SyntaxKind::TokenLBrace | SyntaxKind::TokenRBrace
+                            )
+                        })
+                        .collect();
+                    let saved_fmt = self.counter_sync.footnote_format.clone();
+                    let mut content = String::new();
+                    self.trailing_script = None;
+                    self.last_text_apostrophe = None;
+                    self.counter_sync.footnote_depth += 1;
+                    self.visit_elements(&body, &mut content);
+                    self.counter_sync.footnote_depth =
+                        self.counter_sync.footnote_depth.saturating_sub(1);
+                    self.counter_sync.footnote_format = saved_fmt;
+                    self.trailing_script = None;
+                    self.last_text_apostrophe = None;
+                    let trimmed = trim_converted_arg(&content);
+                    super::markup::emit_footnotetext(self, pending.spec, &trimmed, output);
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     /// Visit a syntax element (node or token)
     pub fn visit_element(&mut self, elem: SyntaxElement, output: &mut String) {
         let pushed = self.prose_url.enter_buffer(output);
@@ -2639,7 +2944,9 @@ impl LatexConverter {
             || self.handle_pending_reference(elem.clone(), output)
             || self.handle_pending_section(elem.clone(), output)
             || self.handle_pending_siunitx(elem.clone(), output)
+            || self.handle_pending_footnotetext(elem.clone(), output)
         {
+            self.counter_sync.after_top_level_list = false;
             self.trailing_script = None;
             return;
         }
@@ -2665,6 +2972,33 @@ impl LatexConverter {
         );
         if !preserves_trailing_script {
             self.trailing_script = None;
+        }
+
+        let preserves_after_top_level_list = matches!(
+            elem.kind(),
+            ScopeRoot
+                | ItemText
+                | ItemParen
+                | ClauseArgument
+                | ItemCurly
+                | ItemCmd
+                | ItemEnv
+                | TokenWhiteSpace
+                | TokenLineBreak
+                | TokenComment
+                | ItemBlockComment
+                | TokenLBrace
+                | TokenRBrace
+                | TokenDollar
+                | TokenBeginMath
+                | TokenEndMath
+                | ClauseCommandName
+                | ItemBegin
+                | ItemEnd
+                | ItemBracket
+        );
+        if !self.state.in_preamble && !preserves_after_top_level_list {
+            self.counter_sync.after_top_level_list = false;
         }
 
         match elem.kind() {
@@ -2730,11 +3064,20 @@ impl LatexConverter {
             ItemCmd => {
                 let saved = self.trailing_script.take();
                 let before_len = output.len();
+                let keep_after_list =
+                    is_command_named(&elem, "par") || is_command_named(&elem, "tylaxop");
                 super::markup::convert_command(self, elem, output);
+                if self.counter_sync.after_top_level_list
+                    && !keep_after_list
+                    && output.len() > before_len
+                {
+                    self.counter_sync.after_top_level_list = false;
+                }
                 let has_pending = self.state.pending_op.is_some()
                     || self.state.pending_citation.is_some()
                     || self.state.pending_reference.is_some()
                     || self.pending_section.is_some()
+                    || self.pending_tag_star
                     || self.siunitx_arg_collector.is_some();
                 self.trailing_script = if output.len() == before_len && !has_pending {
                     saved
@@ -2769,7 +3112,9 @@ impl LatexConverter {
             // Whitespace
             TokenWhiteSpace => {
                 if let SyntaxElement::Token(t) = elem {
-                    if self.state.suppress_next_space {
+                    if self.state.suppress_next_space
+                        || (self.counter_sync.after_top_level_list && output.ends_with('\n'))
+                    {
                         self.state.suppress_next_space = false;
                     } else {
                         output.push_str(t.text());
@@ -3033,16 +3378,6 @@ impl LatexConverter {
         None
     }
 
-    /// Extract a `\texttt` argument: strip TeX grouping braces while keeping
-    /// literal `[...]` brackets and unescaping `\{` / `\}`.
-    pub(crate) fn get_required_texttt_arg(&self, cmd: &CmdItem, index: usize) -> Option<String> {
-        cmd.syntax()
-            .children()
-            .filter(is_required_clause)
-            .nth(index)
-            .map(|child| extract_texttt_content(&child).trim().to_string())
-    }
-
     /// Get an optional argument from a command
     pub fn get_optional_arg(&self, cmd: &CmdItem, index: usize) -> Option<String> {
         let mut optional_count = 0;
@@ -3054,6 +3389,25 @@ impl LatexConverter {
                 if is_bracket {
                     if optional_count == index {
                         return Some(extract_arg_content(&child));
+                    }
+                    optional_count += 1;
+                }
+            }
+        }
+        None
+    }
+
+    /// Get an optional argument preserving inner braces (for typed `\tylaxop{...}` handle detection).
+    pub fn get_optional_arg_with_braces(&self, cmd: &CmdItem, index: usize) -> Option<String> {
+        let mut optional_count = 0;
+        for child in cmd.syntax().children() {
+            if child.kind() == SyntaxKind::ClauseArgument {
+                let is_bracket = child
+                    .children()
+                    .any(|c| c.kind() == SyntaxKind::ItemBracket);
+                if is_bracket {
+                    if optional_count == index {
+                        return Some(extract_arg_content_with_braces(&child));
                     }
                     optional_count += 1;
                 }
@@ -3161,6 +3515,9 @@ impl LatexConverter {
     /// Get a required argument from a command and convert it to Typst
     pub fn get_converted_required_arg(&mut self, cmd: &CmdItem, index: usize) -> Option<String> {
         let raw_text = self.get_required_arg_with_braces(cmd, index)?;
+        if self.counter_sync.ops.contains_handle_in(&raw_text) {
+            return self.convert_required_arg(cmd, index);
+        }
         Some(convert_caption_text(&raw_text))
     }
 
@@ -3193,10 +3550,18 @@ impl LatexConverter {
             .map(|arg| arg.content)
     }
 
+    /// Extract raw op-stripped argument for metadata (title, author, date).
+    pub(crate) fn extract_metadata_raw(&self, cmd: &CmdItem) -> Option<String> {
+        self.get_required_arg_with_braces(cmd, 0)
+            .map(|raw| self.counter_sync.ops.strip_handles_in_str(&raw))
+    }
+
     /// Extract and convert argument for metadata (title, author, date)
     pub fn extract_metadata_arg(&mut self, cmd: &CmdItem) -> Option<String> {
-        self.get_required_arg_with_braces(cmd, 0)
-            .map(|raw| convert_caption_text(&raw).trim().to_string())
+        let raw = self.extract_metadata_raw(cmd)?;
+        let mut fnsym = 0usize;
+        let (rendered, _) = super::utils::convert_metadata_text(&raw, &mut fnsym);
+        Some(rendered.trim().to_string())
     }
 
     /// Extract inner content of a curly/bracket node, skipping its braces
@@ -3221,8 +3586,8 @@ impl LatexConverter {
         }
     }
 
-    /// Post-process math output
-    pub fn postprocess_math(&self, input: String) -> String {
+    /// Post-process math output without stripping trailing line breaks.
+    pub(crate) fn postprocess_math_raw(&self, input: String) -> String {
         let mut result = input;
 
         result = self.fix_operatorname(&result);
@@ -3248,13 +3613,17 @@ impl LatexConverter {
 
         // Repair base-less `_`/`^` attachments now that spacing is canonical
         // (`(_(` and leading `^(` are literal). Typst rejects these otherwise.
-        result = self.fix_baseless_attachment(&result);
+        self.fix_baseless_attachment(&result)
+    }
 
+    /// Post-process math output
+    pub fn postprocess_math(&self, input: String) -> String {
+        let result = self.postprocess_math_raw(input);
         strip_trailing_line_breaks(&result).to_string()
     }
 
-    /// Clean up math spacing
-    pub fn cleanup_math_spacing(&self, input: &str) -> String {
+    /// Clean up math spacing without stripping trailing line breaks.
+    pub(crate) fn cleanup_math_spacing_raw(&self, input: &str) -> String {
         let mut result = input.to_string();
 
         while result.contains("  ") {
@@ -3278,8 +3647,12 @@ impl LatexConverter {
         // Rewrite `\left\{ ... \right.` and repair base-less `_`/`^` attachments
         // (see `postprocess_math`); the inline `$...$` path flows through here.
         result = self.fix_left_brace_cases(&result);
-        result = self.fix_baseless_attachment(&result);
+        self.fix_baseless_attachment(&result)
+    }
 
+    /// Clean up math spacing
+    pub fn cleanup_math_spacing(&self, input: &str) -> String {
+        let result = self.cleanup_math_spacing_raw(input);
         strip_trailing_line_breaks(&result).to_string()
     }
 
@@ -3798,14 +4171,45 @@ impl LatexConverter {
     pub fn build_document(&self, content: String) -> String {
         let mut doc = String::new();
 
+        let (resolved_title, resolved_author, resolved_date) =
+            if self.counter_sync.metadata_title_raw.is_some()
+                || self.counter_sync.metadata_author_raw.is_some()
+                || self.counter_sync.metadata_date_raw.is_some()
+            {
+                let mut fnsym = 0usize;
+                let title = self.counter_sync.metadata_title_raw.as_deref().map(|raw| {
+                    let (rendered, plain) = super::utils::convert_metadata_text(raw, &mut fnsym);
+                    (rendered.trim().to_string(), plain.trim().to_string())
+                });
+                let author = self.counter_sync.metadata_author_raw.as_deref().map(|raw| {
+                    let (rendered, plain) = super::utils::convert_metadata_text(raw, &mut fnsym);
+                    (rendered.trim().to_string(), plain.trim().to_string())
+                });
+                let date = self.counter_sync.metadata_date_raw.as_deref().map(|raw| {
+                    let (rendered, _) = super::utils::convert_metadata_text(raw, &mut fnsym);
+                    rendered.trim().to_string()
+                });
+                (
+                    title.or_else(|| self.state.title.clone().map(|t| (t.clone(), t))),
+                    author.or_else(|| self.state.author.clone().map(|a| (a.clone(), a))),
+                    date.or_else(|| self.state.date.clone()),
+                )
+            } else {
+                (
+                    self.state.title.clone().map(|t| (t.clone(), t)),
+                    self.state.author.clone().map(|a| (a.clone(), a)),
+                    self.state.date.clone(),
+                )
+            };
+
         // Document metadata
-        if self.state.title.is_some() || self.state.author.is_some() {
+        if resolved_title.is_some() || resolved_author.is_some() {
             doc.push_str("#set document(\n");
-            if let Some(ref title) = self.state.title {
-                let _ = writeln!(doc, "  title: \"{}\",", metadata_string(title));
+            if let Some((_, ref plain)) = resolved_title {
+                let _ = writeln!(doc, "  title: \"{}\",", metadata_string(plain));
             }
-            if let Some(ref author) = self.state.author {
-                let _ = writeln!(doc, "  author: \"{}\",", metadata_string(author));
+            if let Some((_, ref plain)) = resolved_author {
+                let _ = writeln!(doc, "  author: \"{}\",", metadata_string(plain));
             }
             doc.push_str(")\n\n");
         }
@@ -3827,16 +4231,214 @@ impl LatexConverter {
             }
         }
 
+        // Clean up content before deciding conditional document helpers
+        let cleaned_content = clean_whitespace(&content);
+
+        let needs_ref_page = cleaned_content.contains("tylax-ref-page");
+        let needs_pageref =
+            cleaned_content.contains("_tylax_pageref(") || doc.contains("_tylax_pageref(");
+        let needs_fmt_p = needs_pageref
+            || needs_ref_page
+            || cleaned_content.contains("_tylax_fmt_p(")
+            || doc.contains("_tylax_fmt_p(");
+        let needs_fmt_v = needs_fmt_p
+            || needs_ref_page
+            || cleaned_content.contains("_tylax_fmt_v(")
+            || doc.contains("_tylax_fmt_v(");
+        let needs_p = needs_fmt_p
+            || needs_ref_page
+            || cleaned_content.contains("_tylax_p(")
+            || doc.contains("_tylax_p(");
+
+        if needs_p {
+            doc.push_str(
+                "#let _tylax_p(loc) = counter(page).at(loc).first() + state(\"_tylax_poff\", 0).at(loc)\n\n",
+            );
+        }
+        if needs_fmt_v {
+            doc.push_str(
+                "#let _tylax_fmt_v(v, fmt) = {\n  \
+                   if fmt == none or fmt == \"1\" {\n    \
+                     if v < 0 { \"-\" + str(-v) } else { str(v) }\n  \
+                   } else if type(fmt) == function {\n    \
+                     fmt(v)\n  \
+                   } else if v > 0 {\n    \
+                     numbering(fmt, v)\n  \
+                   } else { \"\" }\n\
+                 }\n\n",
+            );
+        }
+        if needs_fmt_p {
+            doc.push_str(
+                "#let _tylax_fmt_p(loc) = {\n  \
+                   let p = _tylax_p(loc)\n  \
+                   let pfmt = state(\"_tylax_pfmt\", none).at(loc)\n  \
+                   let pfmt = if pfmt != none { pfmt } else { loc.page-numbering() }\n  \
+                   _tylax_fmt_v(p, pfmt)\n\
+                 }\n\n",
+            );
+        }
+        if needs_pageref {
+            doc.push_str(
+                "#let _tylax_pageref(lbl) = context {\n  \
+                   let m = query(lbl)\n  \
+                   if m.len() > 0 {\n    \
+                     let loc = m.first().location()\n    \
+                     let same = query(<_tylax_pm>).filter(e => e.location().page() == loc.page())\n    \
+                     let loc = if same.len() > 0 { same.last().location() } else { loc }\n    \
+                     _tylax_fmt_p(loc)\n  \
+                   } else { \"??\" }\n\
+                 }\n\n",
+            );
+        }
+
+        let needs_ref_hook = doc.contains("tylax-eq-bare")
+            || cleaned_content.contains("tylax-eq-bare")
+            || cleaned_content.contains("tylax-ref");
+        if needs_ref_hook {
+            let ref_page_branch = if needs_ref_page {
+                "      if \"tylax-ref-page\" in el.value {\n        \
+                         let fmt = el.value.at(\"tylax-ref-page\")\n        \
+                         let val = if fmt == \"auto\" { _tylax_fmt_p(el.location()) } else { _tylax_fmt_v(_tylax_p(el.location()), fmt) }\n        \
+                         let sup = it.supplement\n        \
+                         return if sup == auto or sup == none { link(el.location(), val) } else { link(el.location(), [#sup #val]) }\n      \
+                       }\n"
+            } else {
+                ""
+            };
+            doc.push_str(&format!(
+                "#show ref: it => {{\n  \
+                   let el = it.element\n  \
+                   if el != none {{\n    \
+                     if el.func() == metadata and type(el.value) == dictionary {{\n      \
+                       if \"tylax-ref\" in el.value {{\n        \
+                         let val = el.value.at(\"tylax-ref\")\n        \
+                         let sup = it.supplement\n        \
+                         return if sup == auto or sup == none {{ link(el.location(), val) }} else {{ link(el.location(), [#sup #val]) }}\n      \
+                       }}\n\
+                 {ref_page_branch}    \
+                     }}\n    \
+                     if el.func() == math.equation and el.numbering != none and type(el.numbering) == function {{\n      \
+                       let rendered = numbering(el.numbering, ..counter(math.equation).at(el.location()))\n      \
+                       if type(rendered) == content and rendered.func() == [].func() {{\n        \
+                         let meta = rendered.children.find(c => c.func() == metadata and type(c.value) == dictionary and \"tylax-eq-bare\" in c.value)\n        \
+                         if meta != none {{\n          \
+                           let bare = meta.value.at(\"tylax-eq-bare\")\n          \
+                           let sup = if it.supplement == auto {{ el.supplement }} else {{ it.supplement }}\n          \
+                           return if sup == none {{ link(el.location(), bare) }} else {{ link(el.location(), [#sup #bare]) }}\n        \
+                         }}\n      \
+                       }}\n    \
+                     }}\n  \
+                   }}\n  \
+                   it\n\
+                 }}\n\n"
+            ));
+        }
+
+        if cleaned_content.contains("#_tylax_align[") {
+            doc.push_str(
+                "#let _tylax_align_ap = $&$.body\n\
+                 #let _tylax_unwrap_eq(body) = {\n  \
+                   if body.func() == math.equation { return _tylax_unwrap_eq(body.body) }\n  \
+                   if body.func() == [].func() {\n    \
+                     let non_space = body.children.filter(c => c != [ ])\n    \
+                     if non_space.len() == 1 and non_space.first().func() == math.equation {\n      \
+                       return _tylax_unwrap_eq(non_space.first().body)\n    \
+                     }\n  \
+                   }\n  \
+                   body\n\
+                 }\n\
+                 #let _tylax_align_cols(inner) = {\n  \
+                   let children = if inner.func() == [].func() { inner.children } else { (inner,) }\n  \
+                   let cols = ()\n  \
+                   let cur = ()\n  \
+                   for ch in children {\n    \
+                     if ch == _tylax_align_ap {\n      \
+                       cols.push(if cur.len() > 0 { cur.join() } else { [] })\n      \
+                       cur = ()\n    \
+                     } else {\n      \
+                       cur.push(ch)\n    \
+                     }\n  \
+                   }\n  \
+                   cols.push(if cur.len() > 0 { cur.join() } else { [] })\n  \
+                   cols\n\
+                 }\n\
+                 #let _tylax_align(body) = context {\n  \
+                   let raw = if body.func() == [].func() { body.children } else { (body,) }\n  \
+                   let eqs = raw.filter(c => c.func() == math.equation)\n  \
+                   let row_cols = eqs.map(eq => _tylax_align_cols(_tylax_unwrap_eq(eq.body)))\n  \
+                   let ncols = calc.max(0, ..row_cols.map(r => r.len()))\n  \
+                   let widths = range(ncols).map(ci => {\n    \
+                     calc.max(0pt, ..row_cols.map(r => {\n      \
+                       if ci < r.len() { measure($display(#r.at(ci))$).width } else { 0pt }\n    \
+                     }))\n  \
+                   })\n  \
+                   show math.equation.where(block: true): it => {\n    \
+                     let inner = _tylax_unwrap_eq(it.body)\n    \
+                     let children = if inner.func() == [].func() { inner.children } else { (inner,) }\n    \
+                     if children.any(c => c == linebreak()) { return it }\n    \
+                     let cols = _tylax_align_cols(inner)\n    \
+                     let grid_cols = ()\n    \
+                     let grid_align = ()\n    \
+                     let grid_cells = ()\n    \
+                     for ci in range(ncols) {\n      \
+                       if ci > 0 and calc.rem(ci, 2) == 0 {\n        \
+                         grid_cols.push(2em)\n        \
+                         grid_align.push(left + horizon)\n        \
+                         grid_cells.push([])\n      \
+                       } else if ci > 0 {\n        \
+                         grid_cols.push(0.25em)\n        \
+                         grid_align.push(left + horizon)\n        \
+                         grid_cells.push([])\n      \
+                       }\n      \
+                       grid_cols.push(widths.at(ci, default: 0pt))\n      \
+                       grid_align.push((if calc.rem(ci, 2) == 0 { right } else { left }) + horizon)\n      \
+                       grid_cells.push(if ci < cols.len() { $display(#cols.at(ci))$ } else { [] })\n    \
+                     }\n    \
+                     let row_math = grid(columns: grid_cols, align: grid_align, ..grid_cells)\n    \
+                     let num = if it.numbering != none { box(numbering(it.numbering, ..counter(math.equation).at(it.location()))) } else { none }\n    \
+                     block(width: 100%, grid(\n      \
+                       columns: (1fr, auto, 1fr),\n      \
+                       align: (left, center + horizon, right + horizon),\n      \
+                       [],\n      \
+                       row_math,\n      \
+                       num,\n    \
+                     ))\n  \
+                   }\n  \
+                   body\n\
+                 }\n\n",
+            );
+        }
+
+        if self.counter_sync.has_nested_enumerate {
+            doc.push_str(&super::counter_sync::format_latex_enum_numbering(0));
+            doc.push_str("\n\n");
+        }
+
+        if cleaned_content.contains("_tylax_div(") {
+            doc.push_str(
+                "#let _tylax_div(a, b) = {\n  \
+                   if b == 0 { 0 } else {\n    \
+                     let q = calc.quo(a, b)\n    \
+                     let r = calc.rem(a, b)\n    \
+                     if calc.abs(r) + calc.abs(r) >= calc.abs(b) {\n      \
+                       if (a >= 0) == (b >= 0) { q + 1 } else { q - 1 }\n    \
+                     } else { q }\n  \
+                   }\n\
+                 }\n\n",
+            );
+        }
+
         // Title block
-        if self.state.title.is_some() || self.state.author.is_some() {
+        if resolved_title.is_some() || resolved_author.is_some() {
             doc.push_str("#align(center)[\n");
-            if let Some(ref title) = self.state.title {
+            if let Some((ref title, _)) = resolved_title {
                 let _ = writeln!(doc, "  #text(size: 2em, weight: \"bold\")[{}]", title);
             }
-            if let Some(ref author) = self.state.author {
+            if let Some((ref author, _)) = resolved_author {
                 let _ = write!(doc, "  \n  #text(size: 1.2em)[{}]\n", author);
             }
-            if let Some(ref date) = self.state.date {
+            if let Some(ref date) = resolved_date {
                 if date == "\\today" {
                     doc.push_str("  \n  #datetime.today().display()\n");
                 } else {
@@ -3846,8 +4448,6 @@ impl LatexConverter {
             doc.push_str("]\n\n");
         }
 
-        // Clean up content
-        let cleaned_content = clean_whitespace(&content);
         doc.push_str(&cleaned_content);
 
         // Add warnings as comments

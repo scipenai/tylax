@@ -4309,8 +4309,8 @@ The formula $E = mc^2$ is famous.
             r"\documentclass{article}\begin{document}\begin{enumerate}\item[(a)] custom enum\end{enumerate}\end{document}",
         );
         assert!(
-            enumerate.contains("+ (a) custom enum"),
-            "enumerate optional label should stay visible, got:\n{}",
+            enumerate.contains("#list(marker: [(a)])[custom enum]") && !enumerate.contains("+ (a)"),
+            "enumerate optional label should stay visible without consuming a numeric slot, got:\n{}",
             enumerate
         );
     }
@@ -7099,7 +7099,9 @@ mod l2t_citation_refs {
         );
         let pageref = latex_to_typst(r#"\pageref{fig:one}"#);
         assert!(
-            pageref.contains("#locate") && pageref.contains("@fig-one.page()"),
+            pageref.contains("#context")
+                && pageref.contains("query(<fig-one>)")
+                && pageref.contains("counter(page).at(loc)"),
             "got: {}",
             pageref
         );

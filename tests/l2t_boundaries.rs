@@ -303,7 +303,7 @@ fn text_quotes_and_at_signs_respect_boundaries() {
         r"\end{document}",
     ));
     assert!(literal_doc.contains("``a'' @b"), "{literal_doc}");
-    assert!(literal_doc.contains("``a' @b`"), "{literal_doc}");
+    assert!(literal_doc.contains("#raw(\"`a' @b\");"), "{literal_doc}");
     assert!(
         literal_doc.contains("#link(\"https://example.com/@user\")"),
         "{literal_doc}"

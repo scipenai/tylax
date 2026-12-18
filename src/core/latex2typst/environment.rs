@@ -7,8 +7,13 @@ use rowan::ast::AstNode;
 use std::fmt::Write;
 
 use super::context::{
-    env_header_args_with_braces, push_escaped_typst_text, ConversionMode, EnvironmentContext,
-    LatexConverter,
+    env_header_args_with_braces, push_escaped_typst_text, strip_math_tag_sentinels, ConversionMode,
+    EnvironmentContext, LatexConverter, INNER_BREAK_SENTINEL, NONUMBER_SENTINEL, TAG_END_SENTINEL,
+    TAG_START_SENTINEL,
+};
+use super::counter_sync::{
+    emit_typst_counter_update, flush_pending_heading_counter_sync, section_base_level,
+    EnumLevelState,
 };
 use super::markup::convert_dimension;
 use super::table::{parse_with_grid_parser, CellAlign, FULL_RULE_MARKER, PARTIAL_RULE_MARKER};
@@ -17,18 +22,99 @@ use super::{ConversionWarning, WarningKind};
 use crate::data::constants::{CodeBlockOptions, TheoremStyle, LANGUAGE_MAP, THEOREM_TYPES};
 use crate::features::refs::label_to_typst;
 
-/// Split a cleaned Typst math body into row strings.
+/// Strip internal math sentinels (`NONUMBER_SENTINEL`, `INNER_BREAK_SENTINEL`,
+/// and `\tag` markers) after row boundaries and numbering decisions have been resolved.
+fn clean_math_sentinels(s: &str) -> String {
+    strip_math_tag_sentinels(s)
+        .replace(NONUMBER_SENTINEL, "")
+        .replace(INNER_BREAK_SENTINEL, " \\ ")
+}
+
+/// Split a cleaned Typst math body into row strings at top-level Typst line breaks
+/// (`\` followed by whitespace or end-of-string), preserving explicit empty rows
+/// (e.g., `a = 1 \\ \\ b = 2` -> `["a = 1", "", "b = 2"]`).
 ///
-/// Rows are separated either by a literal newline (how `align`'s `\\` currently
-/// surfaces after cleanup) or by a lone Typst line break (` \ `). Empty rows are
-/// dropped.
+/// Ignores breaks inside Typst `"..."` string literals or unescaped `{...}` code
+/// braces without tracking raw math `(...)` / `[...]` delimiters so half-open
+/// intervals like `[0, 1)` or `(0, 1]` still split.
 fn split_math_rows(cleaned: &str) -> Vec<String> {
-    cleaned
-        .replace(" \\ ", "\n")
-        .split('\n')
-        .map(|row| row.trim().to_string())
-        .filter(|row| !row.is_empty())
-        .collect()
+    let mut rows = Vec::new();
+    let bytes = cleaned.as_bytes();
+    let mut row_start = 0usize;
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut brace_depth = 0usize;
+
+    while i < bytes.len() {
+        let ch = cleaned[i..].chars().next().expect("valid utf-8 boundary");
+        let ch_len = ch.len_utf8();
+
+        if in_string {
+            if ch == '\\' {
+                i += ch_len;
+                if let Some(next) = cleaned[i..].chars().next() {
+                    i += next.len_utf8();
+                }
+                continue;
+            }
+            if ch == '"' {
+                in_string = false;
+            }
+            i += ch_len;
+            continue;
+        }
+
+        if ch == '\\' {
+            let after = &cleaned[i + ch_len..];
+            if brace_depth == 0
+                && (after.is_empty() || after.chars().next().is_some_and(char::is_whitespace))
+            {
+                rows.push(cleaned[row_start..i].trim().to_string());
+                i += ch_len;
+                row_start = i;
+                continue;
+            }
+            i += ch_len;
+            if let Some(next) = cleaned[i..].chars().next() {
+                i += next.len_utf8();
+            }
+            continue;
+        }
+
+        match ch {
+            '"' => in_string = true,
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            _ => {}
+        }
+        i += ch_len;
+    }
+
+    rows.push(cleaned[row_start..].trim().to_string());
+    rows
+}
+
+/// Extract and strip any `\tag` / `\tag*` sentinel marker from a math row.
+fn take_row_tag(row: &str, tags: &[String]) -> (String, Option<String>) {
+    let mut body = String::with_capacity(row.len());
+    let mut found = None;
+    let mut rest = row;
+    while let Some(start) = rest.find(TAG_START_SENTINEL) {
+        body.push_str(&rest[..start]);
+        let after_start = &rest[start + TAG_START_SENTINEL.len()..];
+        if let Some(end) = after_start.find(TAG_END_SENTINEL) {
+            if let Ok(idx) = after_start[..end].parse::<usize>() {
+                if let Some(expr) = tags.get(idx) {
+                    found = Some(expr.clone());
+                }
+            }
+            rest = &after_start[end + TAG_END_SENTINEL.len()..];
+        } else {
+            rest = after_start;
+        }
+    }
+    body.push_str(rest);
+    (body, found)
 }
 
 /// Find the first inline label marker in math: `#<label>`, or `#label("..")` for
@@ -88,50 +174,259 @@ fn strip_inline_labels(s: &str) -> String {
     out
 }
 
-/// Render labelled multi-row math without leaving invalid labels inside `$...$`.
-///
-/// One label attaches to the whole block, preserving its alignment. Typst cannot
-/// give rows of one block independent labels, so that form degrades to separate
-/// equations and warns rather than silently dropping the alignment.
-fn emit_labelled_math_rows(conv: &mut LatexConverter, output: &mut String, cleaned: &str) -> bool {
-    let rows = split_math_rows(cleaned);
-    let labels: Vec<String> = rows
-        .iter()
-        .filter_map(|row| take_row_label(row).1)
-        .collect();
-    if labels.is_empty() {
-        return false;
+/// Emit a single display equation row, applying `\tag`/`\tag*` overrides,
+/// `\nonumber`/`\notag` suppression, signed non-positive overrides, and any label.
+fn emit_single_math_row(
+    conv: &mut LatexConverter,
+    output: &mut String,
+    body: &str,
+    label: Option<&str>,
+    is_nonumber: bool,
+    custom_tag: Option<&str>,
+) {
+    let cleaned_body = clean_math_sentinels(body);
+    let body = cleaned_body.trim();
+
+    flush_pending_heading_counter_sync(conv, output);
+    if let Some(tag_expr) = custom_tag {
+        conv.counter_sync.pending_dynamic_equation_expr = None;
+        let math_body = if body.is_empty() { "zws" } else { body };
+        let _ = write!(
+            output,
+            "#math.equation(block: true, numbering: (..) => {tag_expr})[\n$ {math_body} $\n]"
+        );
+        if let Some(lbl) = label {
+            let sanitized = sanitize_label(lbl);
+            if !sanitized.is_empty() {
+                let _ = write!(output, " {}", label_to_typst(&sanitized));
+            }
+        }
+        output.push_str("\n#counter(math.equation).update(n => calc.max(0, n - 1));\n");
+        return;
     }
 
-    if labels.len() == 1 {
-        output.push_str("$ ");
-        output.push_str(strip_inline_labels(cleaned).trim());
-        output.push_str(" $");
-        let _ = writeln!(output, " {}", label_to_typst(&sanitize_label(&labels[0])));
-        return true;
-    }
-
-    let message = "Multiple labelled rows in a LaTeX alignment are emitted as separate equations because Typst cannot attach independent labels to rows of one aligned math block.";
-    conv.state.warnings.push(message.to_string());
-    conv.state
-        .add_warning(ConversionWarning::new(WarningKind::ParseError, message));
-
-    for row in rows {
-        let (body, label) = take_row_label(&row);
-        let body = body.trim();
+    if is_nonumber {
+        conv.counter_sync.pending_dynamic_equation_expr = None;
         if body.is_empty() {
-            continue;
+            return;
         }
-        output.push_str("$ ");
+        output.push_str("#math.equation(block: true, numbering: none)[\n$ ");
         output.push_str(body);
-        output.push_str(" $");
-        if let Some(label) = label {
-            let _ = write!(output, " {}", label_to_typst(&sanitize_label(&label)));
-        }
-        output.push('\n');
+        output.push_str(" $\n]\n");
+        return;
     }
 
-    true
+    let dyn_info = if let Some(expr) = conv.counter_sync.pending_dynamic_equation_expr.take() {
+        Some((expr, 0))
+    } else {
+        conv.counter_sync
+            .active_dynamic_equation_base
+            .as_mut()
+            .map(|(expr, idx)| {
+                *idx += 1;
+                (expr.clone(), *idx)
+            })
+    };
+    let mut post_dyn_update: Option<String> = None;
+    let math_body = if body.is_empty() { "zws" } else { body };
+    if let Some((ref dyn_expr, row_offset)) = dyn_info {
+        conv.counter_sync.pending_equation_counter_reset = false;
+        conv.counter_sync.signed_equation_counter = None;
+        let has_chapters = section_base_level(conv.state.document_class.as_deref()) > 0;
+        let sanitized_lbl = label.map(sanitize_label).filter(|s| !s.is_empty());
+        let sel = sanitized_lbl
+            .as_deref()
+            .map(crate::features::refs::typst_label);
+        let (closure, update_val) = format_dynamic_elem_numbering_closure(
+            dyn_expr,
+            row_offset,
+            has_chapters,
+            conv.counter_sync.in_appendix,
+            true,
+            sel.as_deref(),
+            conv.counter_sync.in_document_mode,
+        );
+        let _ = write!(
+            output,
+            "#math.equation(block: true, numbering: (..) => {{ {closure} }})[\n$ "
+        );
+        output.push_str(math_body);
+        output.push_str(" $\n]");
+        post_dyn_update = Some(format!(
+            "#context {{ {update_val} counter(math.equation).update(calc.max(0, _v)); }}\n"
+        ));
+    } else if let Some(ref num_str) =
+        next_signed_element_override(conv, "math.equation", true, output)
+    {
+        let bare = num_str
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(num_str);
+        let _ = write!(
+            output,
+            "#math.equation(block: true, numbering: (..) => [#(\"{num_str}\")#metadata((tylax-eq-bare: \"{bare}\"))])[\n$ "
+        );
+        output.push_str(math_body);
+        output.push_str(" $\n]");
+    } else {
+        output.push_str("$ ");
+        output.push_str(math_body);
+        output.push_str(" $");
+    }
+
+    if let Some(lbl) = label {
+        let sanitized = sanitize_label(lbl);
+        if !sanitized.is_empty() {
+            let _ = write!(output, " {}", label_to_typst(&sanitized));
+        }
+    }
+    output.push('\n');
+    if let Some(stmt) = post_dyn_update {
+        output.push_str(&stmt);
+    }
+}
+
+/// Emit display math rows with Typst equation numbering synchronized to LaTeX's
+/// row-by-row `equation` steps.
+///
+/// Multi-row alignments in document mode emit one equation per row inside
+/// `#_tylax_align[...]` so every numbered row gets its own equation number and
+/// optional `<label>`/`\tag` while preserving column alignment on `&`.
+/// In standalone `convert_math` fragment mode (`conv.in_math_fragment`), single-label
+/// alignments stay one `$ ... $ <label>` block (`matches('$').count() == 2`).
+fn emit_numbered_math_rows(
+    conv: &mut LatexConverter,
+    output: &mut String,
+    cleaned: &str,
+    is_single_equation: bool,
+    wrap_align: bool,
+    default_nonumber: bool,
+) {
+    flush_pending_heading_counter_sync(conv, output);
+    if is_single_equation {
+        let is_nonumber = default_nonumber || cleaned.contains(NONUMBER_SENTINEL);
+        let (without_tag, custom_tag) = take_row_tag(cleaned, &conv.pending_math_tags);
+        let label = take_row_label(&without_tag).1;
+        let body = strip_inline_labels(&without_tag);
+        emit_single_math_row(
+            conv,
+            output,
+            body.trim(),
+            label.as_deref(),
+            is_nonumber,
+            custom_tag.as_deref(),
+        );
+        return;
+    }
+
+    let raw_rows = split_math_rows(cleaned);
+    let mut rows: Vec<(String, Option<String>, bool, Option<String>)> =
+        Vec::with_capacity(raw_rows.len());
+    for raw in raw_rows {
+        let (no_tag, custom_tag) = take_row_tag(&raw, &conv.pending_math_tags);
+        let (body, label) = take_row_label(&no_tag);
+        let is_nonumber = default_nonumber || body.contains(NONUMBER_SENTINEL);
+        let cleaned_body = clean_math_sentinels(&body);
+        rows.push((
+            cleaned_body.trim().to_string(),
+            label,
+            is_nonumber,
+            custom_tag,
+        ));
+    }
+
+    if rows.is_empty() {
+        emit_single_math_row(conv, output, "", None, default_nonumber, None);
+        return;
+    }
+
+    if rows.len() == 1 {
+        let (body, label, is_nonumber, custom_tag) =
+            rows.into_iter().next().expect("rows.len() == 1");
+        emit_single_math_row(
+            conv,
+            output,
+            &body,
+            label.as_deref(),
+            is_nonumber,
+            custom_tag.as_deref(),
+        );
+        return;
+    }
+
+    let labels_count = rows.iter().filter(|(_, lbl, _, _)| lbl.is_some()).count();
+    let has_custom_tags = rows.iter().any(|(_, _, _, tag)| tag.is_some());
+    if conv.in_math_fragment && labels_count == 0 && !has_custom_tags {
+        let all_nonumber = rows.iter().all(|(_, _, nonum, _)| *nonum);
+        let combined = clean_math_sentinels(&strip_inline_labels(cleaned));
+        let combined = super::context::strip_trailing_line_breaks(&combined);
+        emit_single_math_row(conv, output, combined.trim(), None, all_nonumber, None);
+        return;
+    }
+    if conv.in_math_fragment && labels_count == 1 && !has_custom_tags {
+        let (label_idx, label, labelled_is_nonumber) = rows
+            .iter()
+            .enumerate()
+            .find_map(|(i, (_, lbl, nonum, _))| lbl.as_ref().map(|l| (i, l.clone(), *nonum)))
+            .expect("labels_count == 1");
+        let before_steps = rows[..label_idx]
+            .iter()
+            .filter(|(_, _, nonum, _)| !*nonum)
+            .count();
+        let after_steps = rows[(label_idx + 1)..]
+            .iter()
+            .filter(|(_, _, nonum, _)| !*nonum)
+            .count();
+
+        for _ in 0..before_steps {
+            if next_signed_element_override(conv, "math.equation", true, output).is_none() {
+                output.push_str("#counter(math.equation).step();\n");
+            }
+        }
+
+        let combined = clean_math_sentinels(&strip_inline_labels(cleaned));
+        let combined = super::context::strip_trailing_line_breaks(&combined);
+        emit_single_math_row(
+            conv,
+            output,
+            combined.trim(),
+            Some(&label),
+            labelled_is_nonumber,
+            None,
+        );
+
+        for _ in 0..after_steps {
+            if next_signed_element_override(conv, "math.equation", true, output).is_none() {
+                output.push_str("#counter(math.equation).step();\n");
+            }
+        }
+        return;
+    }
+
+    if labels_count >= 2 {
+        let message = "Multiple labelled rows in a LaTeX alignment are emitted as separate equations because Typst cannot attach independent labels to rows of one aligned math block.";
+        conv.state.warnings.push(message.to_string());
+        conv.state
+            .add_warning(ConversionWarning::new(WarningKind::ParseError, message));
+    }
+
+    let use_align_wrapper = wrap_align && !conv.in_math_fragment;
+    if use_align_wrapper {
+        output.push_str("#_tylax_align[\n");
+    }
+    for (body, label, is_nonumber, custom_tag) in rows {
+        emit_single_math_row(
+            conv,
+            output,
+            &body,
+            label.as_deref(),
+            is_nonumber,
+            custom_tag.as_deref(),
+        );
+    }
+    if use_align_wrapper {
+        output.push_str("]\n");
+    }
 }
 
 /// Convert a LaTeX environment
@@ -148,11 +443,27 @@ pub fn convert_environment(conv: &mut LatexConverter, elem: SyntaxElement, outpu
 
     let env_name = env.name_tok().map(|t| t.text().to_string());
     let env_str = env_name.as_deref().unwrap_or("");
+    if !matches!(
+        env_str,
+        "document" | "itemize" | "enumerate" | "description"
+    ) {
+        conv.counter_sync.after_top_level_list = false;
+    }
 
     match env_str {
         // Document environment - marks end of preamble
         "document" => {
             conv.state.in_preamble = false;
+            let preamble_updates = std::mem::take(&mut conv.counter_sync.preamble_counter_updates);
+            for (name, op) in preamble_updates {
+                emit_typst_counter_update(conv, &name, op, output);
+            }
+            if let Some(expr) = conv.counter_sync.preamble_page_numbering.take() {
+                let _ = writeln!(
+                    output,
+                    "#state(\"_tylax_pfmt\", none).update({expr});#metadata(none)<_tylax_pm>"
+                );
+            }
             conv.visit_env_content(&node, output);
         }
 
@@ -192,8 +503,8 @@ pub fn convert_environment(conv: &mut LatexConverter, elem: SyntaxElement, outpu
         "equation" | "equation*" => {
             convert_equation(conv, &node, env_str, output);
         }
-        "align" | "align*" | "aligned" | "alignat" | "alignat*" | "flalign" | "flalign*"
-        | "eqnarray" | "eqnarray*" => {
+        "align" | "align*" | "aligned" | "alignedat" | "alignat" | "alignat*" | "flalign"
+        | "flalign*" | "eqnarray" | "eqnarray*" => {
             convert_align(conv, &node, env_str, output);
         }
         "gather" | "gather*" | "multline" | "multline*" => {
@@ -201,11 +512,21 @@ pub fn convert_environment(conv: &mut LatexConverter, elem: SyntaxElement, outpu
         }
         "split" => {
             // split is usually inside equation, just process content
+            let inside_align = conv.state.is_inside(&EnvironmentContext::Align);
             conv.state.push_env(EnvironmentContext::Align);
             let mut content = String::new();
             conv.visit_env_content(&node, &mut content);
             conv.state.pop_env();
-            output.push_str(&content);
+            let content = strip_math_tag_sentinels(&content).replace(NONUMBER_SENTINEL, "");
+            if inside_align {
+                output.push_str(
+                    &content
+                        .replace(" \\ ", INNER_BREAK_SENTINEL)
+                        .replace('\n', INNER_BREAK_SENTINEL),
+                );
+            } else {
+                output.push_str(&content);
+            }
         }
 
         // Matrix environments
@@ -346,7 +667,9 @@ pub fn convert_environment(conv: &mut LatexConverter, elem: SyntaxElement, outpu
         // Unknown environments - pass through content
         _ => {
             // Check if it's a theorem-like environment defined by user
-            if conv.state.counters.contains_key(env_str) {
+            if conv.state.counters.contains_key(env_str)
+                || conv.counter_sync.custom_theorems.contains_key(env_str)
+            {
                 convert_theorem(conv, &node, env_str, output);
             } else {
                 // Just process content
@@ -361,6 +684,149 @@ pub fn convert_environment(conv: &mut LatexConverter, elem: SyntaxElement, outpu
 // =============================================================================
 // Environment conversion functions
 // =============================================================================
+
+fn format_dynamic_elem_numbering_closure(
+    expr: &str,
+    row_offset: i32,
+    has_chapters: bool,
+    in_appendix: bool,
+    is_equation: bool,
+    label_selector: Option<&str>,
+    in_document_mode: bool,
+) -> (String, String) {
+    let loc_bind = if let Some(sel) = label_selector {
+        format!(
+            "let _m = query({sel}); let _loc = if _m.len() > 0 {{ _m.first().location() }} else {{ here() }}; "
+        )
+    } else {
+        "let _loc = here(); ".to_string()
+    };
+    let localized_expr = expr
+        .replace("counter(page).get()", "counter(page).at(_loc)")
+        .replace(", 0).get()", ", 0).at(_loc)")
+        .replace(", false).get()", ", false).at(_loc)");
+    let p_at_loc = super::counter_sync::typst_page_expr_at_loc(in_document_mode);
+    let p_here = super::counter_sync::typst_page_expr_here(in_document_mode);
+    let page_expr = format!("let p = {p_at_loc};");
+    let offset_suffix = if row_offset != 0 {
+        format!(" + ({row_offset})")
+    } else {
+        String::new()
+    };
+    let appendix_cond = if in_appendix { "true" } else { "false" };
+    if has_chapters {
+        let calc_bare = format!(
+            "{loc_bind}{page_expr} let _a = {localized_expr}; let _ch = _a.at(0); let _v = _a.at(1){offset_suffix}; let _vs = if _v < 0 {{ \"-\" + str(-_v) }} else {{ str(_v) }}; let bare = if _ch > 0 {{ (if {appendix_cond} and _ch >= 1 and _ch <= 26 {{ numbering(\"A\", _ch) }} else {{ str(_ch) }}) + \".\" + _vs }} else {{ _vs }};"
+        );
+        let closure = if is_equation {
+            format!("{calc_bare} [#(\"(\" + bare + \")\")#metadata((tylax-eq-bare: bare))]")
+        } else {
+            format!("{calc_bare} bare")
+        };
+        let update_val =
+            format!("let p = {p_here}; let _a = {expr}; let _v = _a.at(1){offset_suffix};");
+        (closure, update_val)
+    } else {
+        let calc_bare = format!(
+            "{loc_bind}{page_expr} let _v = ({localized_expr}){offset_suffix}; let bare = if _v < 0 {{ \"-\" + str(-_v) }} else {{ str(_v) }};"
+        );
+        let closure = if is_equation {
+            format!("{calc_bare} [#(\"(\" + bare + \")\")#metadata((tylax-eq-bare: bare))]")
+        } else {
+            format!("{calc_bare} bare")
+        };
+        let update_val = format!("let p = {p_here}; let _v = ({expr}){offset_suffix};");
+        (closure, update_val)
+    }
+}
+
+fn dynamic_figure_numbering_and_sync(
+    conv: &LatexConverter,
+    dyn_expr: &str,
+    label_text: &str,
+    figure_kind: &str,
+) -> (String, String) {
+    let has_chapters = section_base_level(conv.state.document_class.as_deref()) > 0;
+    let sel = (!label_text.is_empty())
+        .then(|| sanitize_label(label_text))
+        .filter(|s| !s.is_empty())
+        .as_deref()
+        .map(crate::features::refs::typst_label);
+    let (closure, update_val) = format_dynamic_elem_numbering_closure(
+        dyn_expr,
+        0,
+        has_chapters,
+        conv.counter_sync.in_appendix,
+        false,
+        sel.as_deref(),
+        conv.counter_sync.in_document_mode,
+    );
+    let post = format!(
+        "#context {{ {update_val} counter(figure.where(kind: {figure_kind})).update(calc.max(0, _v)); }}\n"
+    );
+    (closure, post)
+}
+
+fn next_signed_element_override(
+    conv: &mut LatexConverter,
+    counter_expr: &str,
+    is_equation: bool,
+    output: &mut String,
+) -> Option<String> {
+    let (pending, signed) = match counter_expr {
+        "math.equation" => (
+            &mut conv.counter_sync.pending_equation_counter_reset,
+            &mut conv.counter_sync.signed_equation_counter,
+        ),
+        "figure.where(kind: image)" => (
+            &mut conv.counter_sync.pending_figure_counter_reset,
+            &mut conv.counter_sync.signed_figure_counter,
+        ),
+        "figure.where(kind: table)" => (
+            &mut conv.counter_sync.pending_table_counter_reset,
+            &mut conv.counter_sync.signed_table_counter,
+        ),
+        _ => return None,
+    };
+
+    if *pending {
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
+        }
+        let _ = writeln!(output, "#counter({counter_expr}).update(0);");
+        *pending = false;
+    }
+
+    let cur = (*signed)?;
+    let next = cur.saturating_add(1);
+    if next <= 0 {
+        let has_chapters = section_base_level(conv.state.document_class.as_deref()) > 0;
+        let base_num = if has_chapters && conv.counter_sync.signed_heading_counters[0] > 0 {
+            let ch_str = if conv.counter_sync.in_appendix
+                && (1..=26).contains(&conv.counter_sync.signed_heading_counters[0])
+            {
+                ((b'A' + (conv.counter_sync.signed_heading_counters[0] - 1) as u8) as char)
+                    .to_string()
+            } else {
+                conv.counter_sync.signed_heading_counters[0].to_string()
+            };
+            format!("{ch_str}.{}", next)
+        } else {
+            next.to_string()
+        };
+        let label = if is_equation {
+            format!("({base_num})")
+        } else {
+            base_num
+        };
+        *signed = Some(next);
+        *pending = true;
+        Some(label)
+    } else {
+        *signed = None;
+        None
+    }
+}
 
 /// Convert a figure environment
 /// Number of list environments already open around this point.
@@ -379,6 +845,155 @@ fn open_list_depth(conv: &LatexConverter) -> usize {
         .count()
 }
 
+/// Render a list item with a custom Typst `#list(marker: [...])[...]` block,
+/// converting `body_elements` with `indent` reset so nested lists indent cleanly.
+fn starts_with_typst_list_marker(s: &str) -> bool {
+    if s.starts_with("+ ") || s.starts_with("- ") || s.starts_with("/ ") {
+        return true;
+    }
+    let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    digits > 0 && s[digits..].starts_with(". ")
+}
+
+fn emit_custom_marker_enum_item(
+    conv: &mut LatexConverter,
+    marker: &str,
+    body_elements: &[SyntaxElement],
+    output: &mut String,
+) {
+    let saved_indent = std::mem::replace(&mut conv.state.indent, 0);
+    let before_enums = conv.counter_sync.enum_env_counter;
+    conv.counter_sync.custom_enum_wrapper_depth += 1;
+    let wrapper_depth = conv.counter_sync.custom_enum_wrapper_depth;
+    conv.state.suppress_next_space = true;
+    let mut body_str = String::new();
+    conv.visit_elements(body_elements, &mut body_str);
+    conv.counter_sync.custom_enum_wrapper_depth -= 1;
+    conv.state.indent = saved_indent;
+    let safe_marker = super::context::escape_unmatched_content_brackets(marker);
+
+    // Preserve first-line indentation when the custom item holds an immediate nested
+    // list (only strip trailing whitespace and leading blank lines).
+    let mut trimmed = body_str.trim_end();
+    while let Some(nl) = trimmed.find('\n') {
+        if trimmed[..nl].trim().is_empty() {
+            trimmed = &trimmed[nl + 1..];
+        } else {
+            break;
+        }
+    }
+    let starts_with_list = starts_with_typst_list_marker(trimmed.trim_start());
+    let body_slice = if starts_with_list {
+        trimmed
+    } else {
+        trimmed.trim_start()
+    };
+    let safe_body = super::context::escape_unmatched_content_brackets(body_slice);
+    if conv.counter_sync.enum_env_counter > before_enums {
+        let enum_rule = super::counter_sync::format_latex_enum_numbering(wrapper_depth);
+        let sep = if starts_with_list { ";\n" } else { ";" };
+        let _ = write!(
+            output,
+            "#list(marker: [{safe_marker}])[{enum_rule}{sep}{safe_body}]"
+        );
+    } else if starts_with_list {
+        let _ = write!(output, "#list(marker: [{safe_marker}])[\n{safe_body}]");
+    } else {
+        let _ = write!(output, "#list(marker: [{safe_marker}])[{safe_body}]");
+    }
+}
+
+fn convert_enumerate_items(
+    conv: &mut LatexConverter,
+    node: &SyntaxNode,
+    output: &mut String,
+) -> bool {
+    let mut pre_items: Vec<SyntaxElement> = Vec::new();
+    let mut items: Vec<(CmdItem, Vec<SyntaxElement>)> = Vec::new();
+    for child in node.children_with_tokens() {
+        if matches!(child.kind(), SyntaxKind::ItemBegin | SyntaxKind::ItemEnd) {
+            continue;
+        }
+        if let SyntaxElement::Node(ref n) = child {
+            if let Some(cmd) = CmdItem::cast(n.clone()) {
+                if cmd.name_tok().as_ref().map(|t| t.text()) == Some("\\item") {
+                    items.push((cmd, Vec::new()));
+                    continue;
+                }
+            }
+        }
+        if let Some((_, body)) = items.last_mut() {
+            body.push(child);
+        } else {
+            pre_items.push(child);
+        }
+    }
+    if items.is_empty() {
+        return false;
+    }
+
+    conv.visit_elements(&pre_items, output);
+    for (item_cmd, body_elements) in items {
+        output.push('\n');
+        for _ in 0..conv.state.indent {
+            output.push(' ');
+        }
+        if let Some(label) = conv.convert_optional_arg(&item_cmd, 0) {
+            if let Some(state) = conv.counter_sync.enum_levels.last_mut() {
+                state.force_explicit_number = true;
+            }
+            emit_custom_marker_enum_item(conv, label.trim(), &body_elements, output);
+        } else {
+            enum EnumItemPlan {
+                CustomMarker(String),
+                ExplicitNum(i32),
+                Plus,
+            }
+            let plan = if let Some(state) = conv.counter_sync.enum_levels.last_mut() {
+                let prev_next = state.typst_next;
+                let force_explicit = state.force_explicit_number;
+                let (target, had_override) = match state.override_current.take() {
+                    Some(cur) => (cur.saturating_add(1), true),
+                    None => (prev_next, false),
+                };
+                state.typst_next = target.saturating_add(1);
+                if target < 0 || (target == 0 && state.level > 0) {
+                    state.force_explicit_number = true;
+                    let marker = match state.level {
+                        0 => format!("#(\"{target}.\")"),
+                        1 => "()".to_string(),
+                        _ => ".".to_string(),
+                    };
+                    EnumItemPlan::CustomMarker(marker)
+                } else if force_explicit || (had_override && target != prev_next) {
+                    state.force_explicit_number = false;
+                    EnumItemPlan::ExplicitNum(target)
+                } else {
+                    EnumItemPlan::Plus
+                }
+            } else {
+                EnumItemPlan::Plus
+            };
+            match plan {
+                EnumItemPlan::CustomMarker(marker) => {
+                    emit_custom_marker_enum_item(conv, &marker, &body_elements, output);
+                }
+                EnumItemPlan::ExplicitNum(target) => {
+                    let _ = write!(output, "{target}. ");
+                    conv.state.suppress_next_space = true;
+                    conv.visit_elements(&body_elements, output);
+                }
+                EnumItemPlan::Plus => {
+                    output.push_str("+ ");
+                    conv.state.suppress_next_space = true;
+                    conv.visit_elements(&body_elements, output);
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Convert a list environment. Typst nests by INDENTATION, already maintained
 /// by `push_env`/`pop_env`; what matters here is the paragraph break, since a
 /// blank line after a NESTED list would end its parent too (issue #43).
@@ -389,11 +1004,53 @@ fn convert_list(
     output: &mut String,
 ) {
     let nested = open_list_depth(conv) > 0;
+    let is_enum = context == EnvironmentContext::Enumerate;
+    let force_restart = if !nested {
+        let restart = is_enum && conv.counter_sync.after_top_level_list;
+        conv.counter_sync.after_top_level_list = false;
+        restart
+    } else {
+        false
+    };
+    if is_enum {
+        conv.counter_sync.enum_env_counter += 1;
+        let level = conv
+            .counter_sync
+            .enum_levels
+            .len()
+            .min(usize::from(u8::MAX)) as u8;
+        if level > 0 {
+            conv.counter_sync.has_nested_enumerate = true;
+        }
+        conv.counter_sync.enum_levels.push(EnumLevelState {
+            level,
+            typst_next: 1,
+            override_current: None,
+            force_explicit_number: !nested && force_restart,
+        });
+    }
     conv.state.push_env(context);
-    conv.visit_env_content(node, output);
+    if !is_enum || !convert_enumerate_items(conv, node, output) {
+        conv.visit_env_content(node, output);
+    }
     conv.state.pop_env();
+    if is_enum {
+        conv.counter_sync.enum_levels.pop();
+    }
     if !nested {
-        output.push('\n');
+        while output.ends_with([' ', '\t']) {
+            output.pop();
+        }
+        conv.prose_url.on_output_truncated(output, output.len());
+        if !output.ends_with("\n\n") {
+            if output.ends_with('\n') {
+                output.push('\n');
+            } else {
+                output.push_str("\n\n");
+            }
+        }
+        conv.state.suppress_next_space = true;
+        conv.counter_sync.after_top_level_list = true;
     }
 }
 
@@ -435,7 +1092,28 @@ fn convert_figure(conv: &mut LatexConverter, node: &SyntaxNode, output: &mut Str
     conv.visit_elements(&body_elements, &mut body);
     let body = body.trim();
 
+    flush_pending_heading_counter_sync(conv, output);
+    let dyn_fig_expr = conv.counter_sync.pending_dynamic_figure_expr.take();
+    let dyn_fig = dyn_fig_expr
+        .as_deref()
+        .filter(|_| caption_cmd.is_some())
+        .map(|dyn_expr| {
+            conv.counter_sync.pending_figure_counter_reset = false;
+            conv.counter_sync.signed_figure_counter = None;
+            dynamic_figure_numbering_and_sync(conv, dyn_expr, &label_text, "image")
+        });
+    let signed_override = if dyn_fig.is_none() && caption_cmd.is_some() {
+        next_signed_element_override(conv, "figure.where(kind: image)", false, output)
+    } else {
+        None
+    };
+
     output.push_str("\n#figure(\n");
+    if let Some((ref closure, _)) = dyn_fig {
+        let _ = writeln!(output, "  numbering: (..) => {{ {closure} }},");
+    } else if let Some(ref num_str) = signed_override {
+        let _ = writeln!(output, "  numbering: (..) => \"{}\",", num_str);
+    }
     if body.is_empty() {
         output.push_str("  [],\n");
     } else {
@@ -456,6 +1134,9 @@ fn convert_figure(conv: &mut LatexConverter, node: &SyntaxNode, output: &mut Str
     }
 
     output.push('\n');
+    if let Some((_, post)) = dyn_fig {
+        output.push_str(&post);
+    }
 
     conv.state.pop_env();
 }
@@ -499,8 +1180,29 @@ fn convert_table(conv: &mut LatexConverter, node: &SyntaxNode, output: &mut Stri
     conv.visit_elements(&body_elements, &mut table_content);
     let table_content = table_content.trim();
 
+    flush_pending_heading_counter_sync(conv, output);
+    let dyn_tbl_expr = conv.counter_sync.pending_dynamic_table_expr.take();
+    let dyn_tbl = dyn_tbl_expr
+        .as_deref()
+        .filter(|_| caption_cmd.is_some())
+        .map(|dyn_expr| {
+            conv.counter_sync.pending_table_counter_reset = false;
+            conv.counter_sync.signed_table_counter = None;
+            dynamic_figure_numbering_and_sync(conv, dyn_expr, &label_text, "table")
+        });
+    let signed_override = if dyn_tbl.is_none() && caption_cmd.is_some() {
+        next_signed_element_override(conv, "figure.where(kind: table)", false, output)
+    } else {
+        None
+    };
+
     // Build properly formatted figure
     output.push_str("\n#figure(");
+    if let Some((ref closure, _)) = dyn_tbl {
+        let _ = write!(output, "\n  numbering: (..) => {{ {closure} }},");
+    } else if let Some(ref num_str) = signed_override {
+        let _ = write!(output, "\n  numbering: (..) => \"{}\",", num_str);
+    }
 
     // Convert caption content (may contain math)
     if let Some(ref cmd) = caption_cmd {
@@ -518,6 +1220,9 @@ fn convert_table(conv: &mut LatexConverter, node: &SyntaxNode, output: &mut Stri
     }
 
     output.push('\n');
+    if let Some((_, post)) = dyn_tbl {
+        output.push_str(&post);
+    }
 
     conv.state.pop_env();
 }
@@ -615,13 +1320,15 @@ fn convert_equation(
     // strip any inline `#<..>` marker the `\label` handler left in the body
     // (issue #43).
     let cleaned = conv.cleanup_math_spacing(&math_content);
+    let has_nonumber = cleaned.contains(NONUMBER_SENTINEL);
+    let (without_tag, custom_tag) = take_row_tag(&cleaned, &conv.pending_math_tags);
     // A label nested in `aligned`/`split` arrives as an inline marker but names
     // this enclosing equation, so retain the first before removing markers.
     if label.is_empty() {
-        label = take_row_label(&cleaned).1.unwrap_or_default();
+        label = take_row_label(&without_tag).1.unwrap_or_default();
     }
-    let cleaned = strip_inline_labels(&cleaned);
-    let cleaned = cleaned.trim();
+    let cleaned_body = clean_math_sentinels(&strip_inline_labels(&without_tag));
+    let cleaned = cleaned_body.trim();
 
     // Inside other math, as KaTeX allows: only the body, since a nested
     // `$ … $` would close the outer equation.
@@ -632,22 +1339,27 @@ fn convert_equation(
         return;
     }
 
-    // For starred equations (equation*), disable numbering
-    if is_starred {
+    if custom_tag.is_some() {
+        let lbl = (!label.is_empty()).then_some(label.as_str());
+        emit_single_math_row(
+            conv,
+            output,
+            cleaned,
+            lbl,
+            is_starred || has_nonumber,
+            custom_tag.as_deref(),
+        );
+    } else if is_starred || has_nonumber {
+        // For starred equations (equation*) or `\nonumber`/`\notag`, disable numbering.
+        flush_pending_heading_counter_sync(conv, output);
         output.push_str("#math.equation(block: true, numbering: none)[\n$ ");
         output.push_str(cleaned);
         output.push_str(" $\n]");
+        output.push('\n');
     } else {
-        output.push_str("$ ");
-        output.push_str(cleaned);
-        output.push_str(" $");
-
-        if !label.is_empty() {
-            let _ = write!(output, " {}", label_to_typst(&sanitize_label(&label)));
-        }
+        let lbl = (!label.is_empty()).then_some(label.as_str());
+        emit_single_math_row(conv, output, cleaned, lbl, false, None);
     }
-
-    output.push('\n');
 
     conv.state.mode = prev_mode;
     conv.state.pop_env();
@@ -680,12 +1392,13 @@ fn convert_align(
     env_name: &str,
     output: &mut String,
 ) {
+    let inside_align = conv.state.is_inside(&EnvironmentContext::Align);
     conv.state.push_env(EnvironmentContext::Align);
     let prev_mode = conv.state.mode;
     conv.state.mode = ConversionMode::Math;
 
-    // Only add $ for non-aligned (aligned is usually inside math mode already)
-    let is_inner = env_name == "aligned";
+    // Only add $ for non-aligned (aligned/alignedat are usually inside math mode already)
+    let is_inner = matches!(env_name, "aligned" | "alignedat");
 
     // Check if this is a starred (unnumbered) environment
     let is_starred = env_name.ends_with('*');
@@ -695,34 +1408,41 @@ fn convert_align(
     let mut math_content = String::new();
     conv.visit_env_content(node, &mut math_content);
 
-    // Apply math cleanup
-    let cleaned = conv.cleanup_math_spacing(&math_content);
-
-    // A `#<..>` inside math creates no resolvable label, so an `align` with
-    // per-row labels splits into one equation per row (issue #43).
+    // Apply math cleanup: keep trailing line breaks when splitting display rows
+    // so explicit empty rows (`a = 1 \\ \end{align}`) remain counted.
     if is_inner {
         // Inside an outer equation: emit the body unchanged (labels stay inline,
         // which the enclosing block handles).
-        output.push_str(&cleaned);
+        let cleaned = conv.cleanup_math_spacing(&math_content);
+        let inner = strip_math_tag_sentinels(&cleaned).replace(NONUMBER_SENTINEL, "");
+        if inside_align {
+            output.push_str(
+                &inner
+                    .replace(" \\ ", INNER_BREAK_SENTINEL)
+                    .replace('\n', INNER_BREAK_SENTINEL),
+            );
+        } else {
+            output.push_str(&inner);
+        }
     } else if nested_in_math(prev_mode, node) {
         // `align` inside other math, as KaTeX allows: a nested `$ … $` would
         // close the outer equation.
-        output.push_str(strip_inline_labels(&cleaned).trim());
-    } else if !is_starred && emit_labelled_math_rows(conv, output, &cleaned) {
-        // Labels are emitted by the shared row renderer above.
-    } else if is_starred {
+        let cleaned = conv.cleanup_math_spacing(&math_content);
+        output.push_str(clean_math_sentinels(&strip_inline_labels(&cleaned)).trim());
+    } else if is_starred && !math_content.contains(TAG_START_SENTINEL) {
         // For starred environments (align*, eqnarray*, etc.), disable numbering
+        let cleaned = conv.cleanup_math_spacing(&math_content);
+        flush_pending_heading_counter_sync(conv, output);
         output.push_str("#math.equation(block: true, numbering: none)[\n$ ");
-        output.push_str(&strip_inline_labels(&cleaned));
+        output.push_str(&clean_math_sentinels(&strip_inline_labels(&cleaned)));
         output.push_str(" $\n]");
         output.push('\n');
     } else {
-        output.push_str("$ ");
-        output.push_str(&strip_inline_labels(&cleaned));
-        output.push_str(" $");
-        output.push('\n');
+        let cleaned = conv.cleanup_math_spacing_raw(&math_content);
+        emit_numbered_math_rows(conv, output, &cleaned, false, true, is_starred);
     }
 
+    conv.counter_sync.active_dynamic_equation_base = None;
     conv.state.mode = prev_mode;
     conv.state.pop_env();
 }
@@ -739,6 +1459,7 @@ fn convert_gather(
     conv.state.mode = ConversionMode::Math;
 
     let is_starred = env_name.ends_with('*');
+    let base_multline = matches!(env_name, "multline" | "multline*");
 
     let mut content = String::new();
     conv.visit_env_content(node, &mut content);
@@ -746,28 +1467,30 @@ fn convert_gather(
     conv.state.mode = prev_mode;
     conv.state.pop_env();
 
-    let processed = conv.postprocess_math(content);
-
     // Inside other math: a nested `$ … $` would close the outer equation.
     if nested_in_math(prev_mode, node) {
-        output.push_str(strip_inline_labels(&processed).trim());
+        let processed = conv.postprocess_math(content);
+        output.push_str(clean_math_sentinels(&strip_inline_labels(&processed)).trim());
         return;
     }
 
-    if !is_starred && emit_labelled_math_rows(conv, output, &processed) {
-        return;
-    }
-
-    let processed = strip_inline_labels(&processed);
-    if is_starred {
+    if is_starred && !content.contains(TAG_START_SENTINEL) {
+        let processed = conv.postprocess_math(content);
+        flush_pending_heading_counter_sync(conv, output);
+        let processed = clean_math_sentinels(&strip_inline_labels(&processed));
         let _ = write!(
             output,
             "#math.equation(block: true, numbering: none)[\n$ {} $\n]\n",
             processed.trim()
         );
+    } else if base_multline {
+        let processed = conv.postprocess_math(content);
+        emit_numbered_math_rows(conv, output, &processed, true, false, is_starred);
     } else {
-        let _ = writeln!(output, "$ {} $", processed.trim());
+        let processed = conv.postprocess_math_raw(content);
+        emit_numbered_math_rows(conv, output, &processed, false, false, is_starred);
     }
+    conv.counter_sync.active_dynamic_equation_base = None;
 }
 
 /// Convert a matrix environment
@@ -1173,24 +1896,37 @@ fn convert_theorem(
     let env_ctx = EnvironmentContext::Theorem(env_name.to_string());
     conv.state.push_env(env_ctx);
 
-    // Get theorem info from mapping table, or use defaults
-    let (display_name, style) = if let Some(info) = THEOREM_TYPES.get(env_name) {
-        (info.display_name.to_string(), info.style)
-    } else {
-        // Fallback: capitalize first letter
-        let name = env_name
-            .chars()
-            .next()
-            .map(|c| c.to_uppercase().to_string())
-            .unwrap_or_default()
-            + &env_name[1..];
-        (name, TheoremStyle::Plain)
-    };
+    let default_style = THEOREM_TYPES
+        .get(env_name)
+        .map_or(TheoremStyle::Plain, |info| info.style);
+    // Get theorem info from custom `\newtheorem` registry, mapping table, or defaults
+    let (display_name, style, is_starred) =
+        if let Some((title, starred)) = conv.counter_sync.custom_theorems.get(env_name) {
+            (title.clone(), default_style, *starred)
+        } else if let Some(info) = THEOREM_TYPES.get(env_name) {
+            (info.display_name.to_string(), info.style, false)
+        } else {
+            // Fallback: capitalize first letter
+            let name = env_name
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_default()
+                + &env_name[1..];
+            (name, TheoremStyle::Plain, false)
+        };
 
-    // Proof doesn't get numbered
+    // Proof and `\newtheorem*` environments don't get numbered
     let is_proof = env_name == "proof";
-    let counter_str = if is_proof {
+    let pending_num = conv.counter_sync.pending_theorem_number.take();
+    let counter_str = if is_proof || is_starred {
         String::new()
+    } else if let Some(num) = pending_num {
+        if num.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" {}", num.trim())
+        }
     } else {
         let counter = conv.state.next_counter(env_name);
         format!(" {}", counter)

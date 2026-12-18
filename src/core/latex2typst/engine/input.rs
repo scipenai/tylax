@@ -339,6 +339,10 @@ pub(crate) struct Checkpoint {
     pub(crate) at_letter: bool,
     /// Number of refused names (set by [`InputStack::commit`]).
     pub(crate) refused: usize,
+    /// Recorded [`ConverterOp`] count at this checkpoint.
+    pub(crate) ops_len: usize,
+    /// Recorded fragment count at this checkpoint.
+    pub(crate) frags_len: usize,
 }
 
 /// An expansion undone for exceeding the token limit, started at a
@@ -1636,6 +1640,13 @@ impl InputStack {
     /// Whether a `\csname` name is being read.
     pub(crate) fn reading_name(&self) -> bool {
         !self.names.is_empty()
+    }
+
+    /// Whether an `\edef`-style collecting frame is currently active on the stack.
+    pub(crate) fn in_collecting_edef(&self) -> bool {
+        self.frames
+            .iter()
+            .any(|f| matches!(f.collect, Some(Collect::Edef { .. })))
     }
 
     /// Whether the innermost expansion written apart is a `\csname` name.

@@ -20,7 +20,10 @@ use mitex_spec::CommandSpecItem;
 use super::context::{
     ConversionMode, EnvironmentContext, LatexConverter, MacroDef, PendingCitation, PendingOperator,
     PendingReference, PendingSection, PendingSiunitx, SiunitxKind, SIZED_BAR_SENTINEL,
-    SIZED_DOUBLE_BAR_SENTINEL,
+    SIZED_DOUBLE_BAR_SENTINEL, TAG_END_SENTINEL, TAG_START_SENTINEL,
+};
+use super::counter_sync::{
+    emit_heading_with_counter_state, handle_tylax_command, section_base_level,
 };
 use super::utils::{protect_top_level_comma, sanitize_label, to_roman_numeral};
 use super::{ConversionWarning, WarningKind};
@@ -297,7 +300,779 @@ fn format_lap_arg(conv: &mut LatexConverter, cmd: &CmdItem) -> (String, bool) {
     (format!("${inner}$"), true)
 }
 
-/// A required argument of a text command inside math, converted as text.
+fn emit_typst_raw_inline(text: &str, output: &mut String) {
+    if text.contains('`') {
+        let escaped = super::utils::escape_typst_raw_string_lit(text);
+        let _ = write!(output, "#raw({escaped});");
+    } else {
+        let _ = write!(output, "`{text}`");
+    }
+}
+
+fn flush_texttt_raw(
+    lit_buf: &mut String,
+    trim_outer: bool,
+    is_final: bool,
+    emitted_visible: &mut bool,
+    output: &mut String,
+) {
+    let mut text = lit_buf.as_str();
+    if trim_outer && !*emitted_visible {
+        text = text.trim_start();
+    }
+    if trim_outer && is_final {
+        text = text.trim_end();
+    }
+    if !text.is_empty() {
+        let escaped = super::utils::escape_typst_raw_string_lit(text);
+        let _ = write!(output, "#raw({escaped});");
+        *emitted_visible = true;
+    }
+    lit_buf.clear();
+}
+
+fn emit_texttt_page_branch(
+    conv: &mut LatexConverter,
+    cond: &super::engine::ops::PageCond,
+    then_frag: super::engine::ops::FragmentId,
+    else_frag: super::engine::ops::FragmentId,
+    output: &mut String,
+) {
+    let (default_ctx, state_loc, p_expr, loc_bind, _) = super::counter_sync::eval_point_parts(conv);
+    let ctx = if matches!(
+        conv.counter_sync.eval_point,
+        super::counter_sync::EvaluationPoint::Here
+    ) {
+        "#context "
+    } else {
+        default_ctx
+    };
+    let cond_s = cond.to_typst_at(state_loc);
+    let p_bind = if cond.uses_page_var() {
+        format!("let p = {p_expr}; ")
+    } else {
+        String::new()
+    };
+
+    let t_src = conv.counter_sync.ops.fragment(then_frag).to_string();
+    let f_src = conv.counter_sync.ops.fragment(else_frag).to_string();
+    let prev_branch = conv.counter_sync.in_dynamic_page_branch;
+    let saved_fn_fmt = conv.counter_sync.footnote_format.clone();
+    conv.counter_sync.in_dynamic_page_branch = true;
+    let mut true_body = String::new();
+    if !t_src.trim().is_empty() {
+        let t_tree = mitex_parser::parse(&t_src, super::context::MERGED_SPEC.clone());
+        emit_texttt_clause_in_order(conv, &t_tree, false, &mut true_body);
+    }
+    conv.counter_sync.footnote_format = saved_fn_fmt.clone();
+    let mut false_body = String::new();
+    if !f_src.trim().is_empty() {
+        let f_tree = mitex_parser::parse(&f_src, super::context::MERGED_SPEC.clone());
+        emit_texttt_clause_in_order(conv, &f_tree, false, &mut false_body);
+    }
+    conv.counter_sync.footnote_format = saved_fn_fmt;
+    conv.counter_sync.in_dynamic_page_branch = prev_branch;
+
+    let safe_t = super::context::escape_unmatched_content_brackets(&true_body);
+    let safe_f = super::context::escape_unmatched_content_brackets(&false_body);
+    if safe_f.is_empty() {
+        let _ = write!(
+            output,
+            "{ctx}{{ {loc_bind}{p_bind}if {cond_s} [{safe_t}] }}"
+        );
+    } else {
+        let _ = write!(
+            output,
+            "{ctx}{{ {loc_bind}{p_bind}if {cond_s} [{safe_t}] else [{safe_f}] }}"
+        );
+    }
+}
+
+fn emit_texttt_node_in_order(
+    conv: &mut LatexConverter,
+    node: &SyntaxNode,
+    lit_buf: &mut String,
+    trim_outer: bool,
+    emitted_visible: &mut bool,
+    skip_spaces: &mut bool,
+    output: &mut String,
+) {
+    use super::engine::ops::ConverterOp;
+
+    for child in node.children_with_tokens() {
+        if conv.handle_pending_footnotetext(child.clone(), output) {
+            *skip_spaces = false;
+            continue;
+        }
+        match child {
+            SyntaxElement::Token(t) => match t.kind() {
+                SyntaxKind::TokenLBrace | SyntaxKind::TokenRBrace => {
+                    *skip_spaces = false;
+                }
+                SyntaxKind::TokenWhiteSpace => {
+                    if *skip_spaces {
+                        let rest = t.text().trim_start_matches([' ', '\t']);
+                        *skip_spaces = false;
+                        lit_buf.push_str(rest);
+                    } else {
+                        lit_buf.push_str(t.text());
+                    }
+                }
+                SyntaxKind::TokenCommandSym => {
+                    if let Some((unescaped, drops_space)) =
+                        super::utils::unescape_texttt_command(t.text())
+                    {
+                        lit_buf.push_str(unescaped);
+                        *skip_spaces = drops_space;
+                    } else {
+                        *skip_spaces = false;
+                        lit_buf.push_str(t.text());
+                    }
+                }
+                _ => {
+                    *skip_spaces = false;
+                    lit_buf.push_str(t.text());
+                }
+            },
+            SyntaxElement::Node(n) => {
+                if n.kind() == SyntaxKind::ItemCmd {
+                    if let Some(op) =
+                        super::utils::lookup_tylaxop_cmd(&n, &conv.counter_sync.ops).cloned()
+                    {
+                        *skip_spaces = false;
+                        flush_texttt_raw(lit_buf, trim_outer, false, emitted_visible, output);
+                        match op {
+                            ConverterOp::PageDisplay { style } => {
+                                super::counter_sync::emit_page_display(conv, style, true, output);
+                                if output.ends_with('}') {
+                                    output.push(';');
+                                }
+                                *emitted_visible = true;
+                            }
+                            ConverterOp::ExprDisplay { style, expr } => {
+                                super::counter_sync::emit_expr_display(
+                                    conv, style, &expr, true, output,
+                                );
+                                if output.ends_with('}') {
+                                    output.push(';');
+                                }
+                                *emitted_visible = true;
+                            }
+                            ConverterOp::PageBranch {
+                                cond,
+                                then_frag,
+                                else_frag,
+                            } => {
+                                emit_texttt_page_branch(conv, &cond, then_frag, else_frag, output);
+                                if output.ends_with('}') {
+                                    output.push(';');
+                                }
+                                *emitted_visible = true;
+                            }
+                            other => {
+                                let before_len = output.len();
+                                super::counter_sync::apply_converter_op(conv, other, output);
+                                while output.len() > before_len && output.ends_with('\n') {
+                                    output.pop();
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(cmd) = CmdItem::cast(n.clone()) {
+                        if let Some(cmd_name) = cmd.name_tok().map(|t| t.text().to_string()) {
+                            if matches!(
+                                cmd_name.as_str(),
+                                "\\footnote" | "\\footnotetext" | "\\footnotemark"
+                            ) {
+                                *skip_spaces = false;
+                                flush_texttt_raw(
+                                    lit_buf,
+                                    trim_outer,
+                                    false,
+                                    emitted_visible,
+                                    output,
+                                );
+                                let prev_mode = conv.state.mode;
+                                conv.state.mode = ConversionMode::Text;
+                                convert_command(conv, SyntaxElement::Node(n), output);
+                                conv.state.mode = prev_mode;
+                                *emitted_visible = true;
+                                continue;
+                            }
+                            match cmd_name.as_str() {
+                                "\\texttt" | "\\tt" | "\\textrm" | "\\text" | "\\textsf"
+                                | "\\mbox" | "\\hbox" => {
+                                    if let Some(clause) = cmd
+                                        .syntax()
+                                        .children()
+                                        .find(super::context::is_required_clause)
+                                    {
+                                        *skip_spaces = false;
+                                        let mut inner_skip = false;
+                                        emit_texttt_node_in_order(
+                                            conv,
+                                            &clause,
+                                            lit_buf,
+                                            false,
+                                            emitted_visible,
+                                            &mut inner_skip,
+                                            output,
+                                        );
+                                        continue;
+                                    }
+                                }
+                                "\\textbf" | "\\bf" | "\\textit" | "\\it" | "\\emph"
+                                | "\\underline" => {
+                                    if let Some(clause) = cmd
+                                        .syntax()
+                                        .children()
+                                        .find(super::context::is_required_clause)
+                                    {
+                                        *skip_spaces = false;
+                                        flush_texttt_raw(
+                                            lit_buf,
+                                            trim_outer,
+                                            false,
+                                            emitted_visible,
+                                            output,
+                                        );
+                                        let mut inner = String::new();
+                                        emit_texttt_clause_in_order(
+                                            conv, &clause, false, &mut inner,
+                                        );
+                                        if !inner.is_empty() {
+                                            let wrapper = match cmd_name.as_str() {
+                                                "\\textbf" | "\\bf" => "strong",
+                                                "\\textit" | "\\it" | "\\emph" => "emph",
+                                                _ => "underline",
+                                            };
+                                            let _ = write!(output, "#{wrapper}[{inner}];");
+                                            *emitted_visible = true;
+                                        }
+                                        continue;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            if let Some((unescaped, drops_space)) =
+                                super::utils::unescape_texttt_command(&cmd_name)
+                            {
+                                lit_buf.push_str(unescaped);
+                                let mut arg_skip = drops_space;
+                                let mut has_args = false;
+                                for arg in n.children() {
+                                    if arg.kind() != SyntaxKind::ClauseCommandName {
+                                        has_args = true;
+                                        arg_skip = false;
+                                        emit_texttt_node_in_order(
+                                            conv,
+                                            &arg,
+                                            lit_buf,
+                                            trim_outer,
+                                            emitted_visible,
+                                            &mut arg_skip,
+                                            output,
+                                        );
+                                    }
+                                }
+                                *skip_spaces = if has_args { arg_skip } else { drops_space };
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if n.kind() == SyntaxKind::ItemCurly {
+                    *skip_spaces = false;
+                }
+                emit_texttt_node_in_order(
+                    conv,
+                    &n,
+                    lit_buf,
+                    trim_outer,
+                    emitted_visible,
+                    skip_spaces,
+                    output,
+                );
+            }
+        }
+    }
+}
+
+fn emit_texttt_clause_in_order(
+    conv: &mut LatexConverter,
+    node: &SyntaxNode,
+    trim_outer: bool,
+    output: &mut String,
+) {
+    let mut lit_buf = String::new();
+    let mut emitted_visible = false;
+    let mut skip_spaces = false;
+    emit_texttt_node_in_order(
+        conv,
+        node,
+        &mut lit_buf,
+        trim_outer,
+        &mut emitted_visible,
+        &mut skip_spaces,
+        output,
+    );
+    flush_texttt_raw(&mut lit_buf, trim_outer, true, &mut emitted_visible, output);
+}
+
+fn emit_styled_footnote(
+    format: &super::counter_sync::FootnoteFormat,
+    content: &str,
+    output: &mut String,
+) {
+    match format.typst_numbering_arg() {
+        None => {
+            let _ = write!(output, "#footnote[{content}]");
+        }
+        Some(arg) => {
+            let _ = write!(output, "#footnote(numbering: {arg})[{content}]");
+        }
+    }
+}
+
+fn record_metadata_command(conv: &mut LatexConverter, base_name: &str, cmd: &CmdItem) {
+    let raw = conv.extract_metadata_raw(cmd);
+    let rendered = raw.as_deref().map(|r| {
+        let mut fnsym = 0usize;
+        let (rendered, _) = super::utils::convert_metadata_text(r, &mut fnsym);
+        rendered.trim().to_string()
+    });
+    match base_name {
+        "title" => {
+            conv.counter_sync.metadata_title_raw = raw;
+            conv.state.title = rendered;
+        }
+        "author" => {
+            conv.counter_sync.metadata_author_raw = raw;
+            conv.state.author = rendered;
+        }
+        "date" => {
+            conv.counter_sync.metadata_date_raw = raw;
+            conv.state.date = rendered;
+        }
+        _ => {}
+    }
+}
+
+fn capture_footnote_spec(
+    conv: &mut LatexConverter,
+    cmd: &CmdItem,
+    step_counter: bool,
+) -> super::counter_sync::PendingFootnotetextSpec {
+    use super::counter_sync::PendingFootnotetextSpec;
+
+    if let Some(frag) = conv.counter_sync.pending_explicit_footnote_label.take() {
+        PendingFootnotetextSpec::ExplicitFragment(frag)
+    } else if let Some(num) = conv.get_optional_arg(cmd, 0).map(|s| s.trim().to_string()) {
+        let has_op_handle = conv
+            .get_optional_arg_with_braces(cmd, 0)
+            .is_some_and(|raw| {
+                raw.contains("\\tylaxop") && conv.counter_sync.ops.contains_handle_in(&raw)
+            });
+        if has_op_handle {
+            let converted = conv.convert_optional_arg(cmd, 0).unwrap_or_default();
+            PendingFootnotetextSpec::RawOptional {
+                num: converted.trim().to_string(),
+                is_typst_content: true,
+            }
+        } else {
+            PendingFootnotetextSpec::RawOptional {
+                num,
+                is_typst_content: false,
+            }
+        }
+    } else if let Some(expr) = conv.counter_sync.pending_dynamic_footnote_expr.take() {
+        conv.counter_sync.signed_footnote_counter = None;
+        PendingFootnotetextSpec::DynamicExpr {
+            expr,
+            format: conv.counter_sync.footnote_format.clone(),
+        }
+    } else if let Some(cur) = conv.counter_sync.signed_footnote_counter {
+        let target_val = if step_counter {
+            cur.saturating_add(1)
+        } else {
+            cur
+        };
+        if target_val <= 0 {
+            conv.counter_sync.signed_footnote_counter = Some(target_val);
+            PendingFootnotetextSpec::SignedCounter {
+                value: target_val,
+                format: conv.counter_sync.footnote_format.clone(),
+            }
+        } else {
+            conv.counter_sync.signed_footnote_counter = None;
+            PendingFootnotetextSpec::Normal {
+                format: conv.counter_sync.footnote_format.clone(),
+            }
+        }
+    } else {
+        PendingFootnotetextSpec::Normal {
+            format: conv.counter_sync.footnote_format.clone(),
+        }
+    }
+}
+
+fn emit_super_raw_optional(num: &str, is_typst_content: bool, output: &mut String) {
+    let trimmed = num.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !is_typst_content && trimmed.contains(['*', '_', '#', '$', '<', '>', '@']) {
+        let lit = super::utils::escape_typst_raw_string_lit(trimmed);
+        let _ = write!(output, "#super[#{lit}];");
+    } else {
+        let safe = super::context::escape_unmatched_content_brackets(trimmed);
+        let _ = write!(output, "#super[{safe}];");
+    }
+}
+
+fn emit_footnote_mark(
+    conv: &mut LatexConverter,
+    spec: super::counter_sync::PendingFootnotetextSpec,
+    emit_visible_mark: bool,
+    output: &mut String,
+) {
+    use super::counter_sync::{
+        format_counter_value_with_style, typst_page_expr_here, FootnoteFormat,
+        PendingFootnotetextSpec,
+    };
+
+    let in_doc = conv.counter_sync.in_document_mode;
+    match spec {
+        PendingFootnotetextSpec::ExplicitFragment(frag) => {
+            if emit_visible_mark {
+                let converted = conv.convert_fragment(frag);
+                let trimmed = converted.trim();
+                if !trimmed.is_empty() {
+                    let safe = super::context::escape_unmatched_content_brackets(trimmed);
+                    let _ = write!(output, "#super[{safe}];");
+                }
+            }
+        }
+        PendingFootnotetextSpec::RawOptional {
+            num,
+            is_typst_content,
+        } => {
+            if emit_visible_mark {
+                emit_super_raw_optional(&num, is_typst_content, output);
+            }
+        }
+        PendingFootnotetextSpec::DynamicExpr { expr, format } => {
+            let p_here = typst_page_expr_here(in_doc);
+            let _ = write!(
+                output,
+                "#context {{ let p = {p_here}; counter(footnote).update(calc.max(0, {expr})); }};"
+            );
+            if emit_visible_mark {
+                let num_body = format.format_value_expr("_v", in_doc);
+                let _ = write!(
+                    output,
+                    "#context {{ let p = {p_here}; let _v = {expr}; super({{ {num_body} }}) }};"
+                );
+            }
+        }
+        PendingFootnotetextSpec::SignedCounter { value, format } => {
+            output.push_str("#counter(footnote).update(0);");
+            if emit_visible_mark {
+                match format {
+                    FootnoteFormat::Style(style) => {
+                        let formatted = format_counter_value_with_style(value, style);
+                        let trimmed = formatted.trim();
+                        if !trimmed.is_empty() {
+                            let safe = super::context::escape_unmatched_content_brackets(trimmed);
+                            let _ = write!(output, "#super[{safe}];");
+                        }
+                    }
+                    FootnoteFormat::CustomBody(_) => {
+                        let body = format.format_value_expr(&value.to_string(), in_doc);
+                        let _ = write!(output, "#super({{ {body} }});");
+                    }
+                }
+            }
+        }
+        PendingFootnotetextSpec::Normal { format } => {
+            output.push_str("#counter(footnote).step();");
+            if emit_visible_mark {
+                let body = format.format_value_expr("counter(footnote).get().first()", in_doc);
+                let _ = write!(output, "#context {{ super({{ {body} }}) }};");
+            }
+        }
+    }
+}
+
+fn format_override_footnote_parts(
+    conv: &mut LatexConverter,
+    spec: super::counter_sync::PendingFootnotetextSpec,
+) -> Option<(String, String)> {
+    use super::counter_sync::{
+        format_counter_value_with_style, typst_page_expr_here, FootnoteFormat,
+        PendingFootnotetextSpec,
+    };
+
+    match spec {
+        PendingFootnotetextSpec::ExplicitFragment(frag) => {
+            let converted = conv.convert_fragment(frag);
+            let trimmed = converted.trim();
+            let num_expr = if trimmed.is_empty() {
+                "\"\"".to_string()
+            } else {
+                format!(
+                    "[{}]",
+                    super::context::escape_unmatched_content_brackets(trimmed)
+                )
+            };
+            Some((
+                format!("(..) => {num_expr}"),
+                "#counter(footnote).update(n => calc.max(0, n - 1));".to_string(),
+            ))
+        }
+        PendingFootnotetextSpec::RawOptional {
+            num,
+            is_typst_content,
+        } => {
+            let trimmed = num.trim();
+            let num_expr = if trimmed.is_empty() {
+                "\"\"".to_string()
+            } else if is_typst_content {
+                format!(
+                    "[{}]",
+                    super::context::escape_unmatched_content_brackets(trimmed)
+                )
+            } else {
+                super::utils::escape_typst_raw_string_lit(trimmed)
+            };
+            Some((
+                format!("(..) => {num_expr}"),
+                "#counter(footnote).update(n => calc.max(0, n - 1));".to_string(),
+            ))
+        }
+        PendingFootnotetextSpec::DynamicExpr { expr, format } => {
+            let p_here = typst_page_expr_here(conv.counter_sync.in_document_mode);
+            let num_body = format.format_value_expr("_v", conv.counter_sync.in_document_mode);
+            Some((
+                format!("(..) => {{ let p = {p_here}; let _v = {expr}; {num_body} }}"),
+                format!("#context {{ let p = {p_here}; counter(footnote).update(calc.max(0, {expr})); }}"),
+            ))
+        }
+        PendingFootnotetextSpec::SignedCounter { value, format } => {
+            let num_expr = match format {
+                FootnoteFormat::Style(style) => {
+                    let formatted = format_counter_value_with_style(value, style);
+                    super::utils::escape_typst_raw_string_lit(&formatted)
+                }
+                FootnoteFormat::CustomBody(_) => {
+                    let num_body = format
+                        .format_value_expr(&value.to_string(), conv.counter_sync.in_document_mode);
+                    format!("{{ {num_body} }}")
+                }
+            };
+            Some((
+                format!("(..) => {num_expr}"),
+                "#counter(footnote).update(0);".to_string(),
+            ))
+        }
+        PendingFootnotetextSpec::Normal { .. } => None,
+    }
+}
+
+fn emit_footnote_with_spec(
+    conv: &mut LatexConverter,
+    spec: super::counter_sync::PendingFootnotetextSpec,
+    content: &str,
+    suppress_super: bool,
+    output: &mut String,
+) {
+    if let super::counter_sync::PendingFootnotetextSpec::Normal { format } = spec {
+        if !suppress_super {
+            emit_styled_footnote(&format, content, output);
+        } else {
+            let arg = format
+                .typst_numbering_arg()
+                .map_or_else(String::new, |a| format!("(numbering: {a})"));
+            let _ = write!(
+                output,
+                "#{{ show super: none; counter(footnote).update(n => calc.max(0, n - 1)); footnote{arg}[{content}] }}"
+            );
+        }
+        return;
+    }
+
+    if let Some((numbering_expr, pre_content)) = format_override_footnote_parts(conv, spec) {
+        if !suppress_super {
+            let _ = write!(
+                output,
+                "#footnote(numbering: {numbering_expr})[{pre_content}{content}]"
+            );
+        } else {
+            let _ = write!(
+                output,
+                "#{{ show super: none; footnote(numbering: {numbering_expr})[{pre_content}{content}] }}"
+            );
+        }
+    }
+}
+
+pub(crate) fn emit_discarded_body_side_effects(
+    conv: &mut LatexConverter,
+    node: &SyntaxNode,
+    output: &mut String,
+) {
+    let saved_fn_fmt = conv.counter_sync.footnote_format.clone();
+    let saved_explicit = conv.counter_sync.pending_explicit_footnote_label.take();
+    let saved_dynamic = conv.counter_sync.pending_dynamic_footnote_expr.take();
+    conv.counter_sync.footnote_depth += 1;
+    emit_discarded_node_side_effects(conv, node, output);
+    conv.counter_sync.footnote_depth = conv.counter_sync.footnote_depth.saturating_sub(1);
+    conv.counter_sync.pending_dynamic_footnote_expr = saved_dynamic;
+    conv.counter_sync.pending_explicit_footnote_label = saved_explicit;
+    conv.counter_sync.footnote_format = saved_fn_fmt;
+}
+
+pub(crate) fn emit_discarded_node_side_effects(
+    conv: &mut LatexConverter,
+    node: &SyntaxNode,
+    output: &mut String,
+) {
+    use super::engine::ops::ConverterOp;
+
+    for child in node.children_with_tokens() {
+        let SyntaxElement::Node(n) = child else {
+            continue;
+        };
+        if n.kind() == SyntaxKind::ItemCmd {
+            if let Some(op) = super::utils::lookup_tylaxop_cmd(&n, &conv.counter_sync.ops).cloned()
+            {
+                match op {
+                    ConverterOp::PageDisplay { .. }
+                    | ConverterOp::ExprDisplay { .. }
+                    | ConverterOp::PageFormatArg { .. } => {}
+                    ConverterOp::PageBranch {
+                        cond,
+                        then_frag,
+                        else_frag,
+                    } => {
+                        let (default_ctx, state_loc, p_expr, loc_bind, _) =
+                            super::counter_sync::eval_point_parts(conv);
+                        let ctx = if matches!(
+                            conv.counter_sync.eval_point,
+                            super::counter_sync::EvaluationPoint::Here
+                        ) {
+                            "#context "
+                        } else {
+                            default_ctx
+                        };
+                        let cond_s = cond.to_typst_at(state_loc);
+                        let p_bind = if cond.uses_page_var() {
+                            format!("let p = {p_expr}; ")
+                        } else {
+                            String::new()
+                        };
+                        let t_src = conv.counter_sync.ops.fragment(then_frag).to_string();
+                        let f_src = conv.counter_sync.ops.fragment(else_frag).to_string();
+                        let prev_branch = conv.counter_sync.in_dynamic_page_branch;
+                        let saved_fn_fmt = conv.counter_sync.footnote_format.clone();
+                        conv.counter_sync.in_dynamic_page_branch = true;
+                        let mut t_effects = String::new();
+                        if !t_src.trim().is_empty() {
+                            let t_tree =
+                                mitex_parser::parse(&t_src, super::context::MERGED_SPEC.clone());
+                            emit_discarded_node_side_effects(conv, &t_tree, &mut t_effects);
+                        }
+                        conv.counter_sync.footnote_format = saved_fn_fmt.clone();
+                        let mut f_effects = String::new();
+                        if !f_src.trim().is_empty() {
+                            let f_tree =
+                                mitex_parser::parse(&f_src, super::context::MERGED_SPEC.clone());
+                            emit_discarded_node_side_effects(conv, &f_tree, &mut f_effects);
+                        }
+                        conv.counter_sync.footnote_format = saved_fn_fmt;
+                        conv.counter_sync.in_dynamic_page_branch = prev_branch;
+                        if !t_effects.is_empty() || !f_effects.is_empty() {
+                            let safe_t =
+                                super::context::escape_unmatched_content_brackets(&t_effects);
+                            let safe_f =
+                                super::context::escape_unmatched_content_brackets(&f_effects);
+                            if safe_f.is_empty() {
+                                let _ = write!(
+                                    output,
+                                    "{ctx}{{ {loc_bind}{p_bind}if {cond_s} [{safe_t}] }};"
+                                );
+                            } else {
+                                let _ = write!(
+                                    output,
+                                    "{ctx}{{ {loc_bind}{p_bind}if {cond_s} [{safe_t}] else [{safe_f}] }};"
+                                );
+                            }
+                        }
+                    }
+                    other => {
+                        let before_len = output.len();
+                        super::counter_sync::apply_converter_op(conv, other, output);
+                        while output.len() > before_len && output.ends_with('\n') {
+                            output.pop();
+                        }
+                        if output.len() > before_len && output.ends_with('}') {
+                            output.push(';');
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some(cmd) = CmdItem::cast(n.clone()) {
+                if let Some(cmd_name) = cmd.name_tok().map(|t| t.text().to_string()) {
+                    match cmd_name.as_str() {
+                        "\\footnote" | "\\footnotemark" => {
+                            let spec = capture_footnote_spec(conv, &cmd, true);
+                            emit_footnote_mark(conv, spec, false, output);
+                            if cmd_name == "\\footnote" {
+                                if let Some(clause) = cmd
+                                    .syntax()
+                                    .children()
+                                    .find(super::context::is_required_clause)
+                                {
+                                    emit_discarded_body_side_effects(conv, &clause, output);
+                                }
+                            }
+                            continue;
+                        }
+                        "\\footnotetext" => {
+                            let _ = capture_footnote_spec(conv, &cmd, false);
+                            if let Some(clause) = cmd
+                                .syntax()
+                                .children()
+                                .find(super::context::is_required_clause)
+                            {
+                                emit_discarded_body_side_effects(conv, &clause, output);
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        emit_discarded_node_side_effects(conv, &n, output);
+    }
+}
+
+pub(crate) fn emit_footnotetext(
+    conv: &mut LatexConverter,
+    spec: super::counter_sync::PendingFootnotetextSpec,
+    content: &str,
+    output: &mut String,
+) {
+    if conv.counter_sync.footnote_depth > 0 {
+        return;
+    }
+    emit_footnote_with_spec(conv, spec, content, true, output);
+}
+
+/// Convert a required argument of a text command inside math, converted as text.
 fn convert_text_arg(conv: &mut LatexConverter, cmd: &CmdItem, index: usize) -> String {
     let previous_mode = conv.state.mode;
     let previous_block = conv.in_math_text_block;
@@ -309,6 +1084,58 @@ fn convert_text_arg(conv: &mut LatexConverter, cmd: &CmdItem, index: usize) -> S
     conv.state.mode = previous_mode;
     conv.in_math_text_block = previous_block;
     content
+}
+
+/// Format a LaTeX `\tag{...}` or `\tag*{...}` custom equation label.
+///
+/// Inside display alignment/equation environments, records the numbering expression
+/// on `conv.pending_math_tags` and emits internal sentinels so the surrounding
+/// equation block renders the custom number as a real Typst equation numbering
+/// callback (preserving `#ref` / `@label` targets).
+pub(crate) fn emit_math_tag(
+    conv: &mut LatexConverter,
+    raw_arg: Option<&str>,
+    fallback_text: &str,
+    starred: bool,
+    output: &mut String,
+) {
+    let in_display_env = matches!(
+        conv.state.current_env(),
+        EnvironmentContext::Align | EnvironmentContext::Equation
+    );
+    let expr = if let Some(quoted) = raw_arg.and_then(latex_text_to_typst_string) {
+        let inner = quoted[1..quoted.len() - 1].trim();
+        if starred {
+            format!("\"{inner}\"")
+        } else if in_display_env {
+            format!("[#(\"({inner})\")#metadata((tylax-eq-bare: \"{inner}\"))]")
+        } else {
+            format!("\"({inner})\"")
+        }
+    } else {
+        let fallback = fallback_text.trim();
+        if starred {
+            format!("[{fallback}]")
+        } else if in_display_env {
+            format!("[({fallback})#metadata((tylax-eq-bare: [{fallback}]))]")
+        } else {
+            format!("[({fallback})]")
+        }
+    };
+
+    if in_display_env {
+        let idx = conv.pending_math_tags.len();
+        conv.pending_math_tags.push(expr);
+        let _ = write!(output, "{TAG_START_SENTINEL}{idx}{TAG_END_SENTINEL}");
+    } else {
+        let _ = write!(output, " #h(1fr) {expr}");
+    }
+}
+
+/// Converts `\text{...}` content to a Typst string literal (`"..."`), or returns
+/// `None` if it contains inline math or non-string commands.
+pub(crate) fn latex_text_to_typst_string_compat(raw: &str) -> Option<String> {
+    latex_text_to_typst_string(raw)
 }
 
 /// `\text` content as a Typst string literal, or `None` when it holds inline math
@@ -727,6 +1554,10 @@ pub fn convert_command(conv: &mut LatexConverter, elem: SyntaxElement, output: &
         return;
     }
 
+    if handle_tylax_command(conv, base_name, &cmd, output) {
+        return;
+    }
+
     // Handle preamble commands
     if conv.state.in_preamble {
         match base_name {
@@ -734,24 +1565,19 @@ pub fn convert_command(conv: &mut LatexConverter, elem: SyntaxElement, output: &
                 // `\documentclass` is not in the spec with an arg pattern, so mitex
                 // leaves `{article}` as a following `ItemCurly` sibling rather than a
                 // required-argument clause. Read it from there.
-                let class = conv
-                    .get_required_arg(&cmd, 0)
-                    .or_else(|| next_curly_sibling_content(cmd.syntax()));
+                let (sib_opts, sib_class) = next_documentclass_info(cmd.syntax());
+                let opts = conv.get_optional_arg(&cmd, 0).or(sib_opts);
+                let class = conv.get_required_arg(&cmd, 0).or(sib_class);
                 if let Some(class) = class {
-                    conv.state.document_class = Some(class.trim().to_string());
+                    let trimmed = class.trim().to_string();
+                    conv.counter_sync.is_twoside =
+                        super::engine::is_twoside_document_class(&trimmed, opts.as_deref());
+                    conv.state.document_class = Some(trimmed);
                 }
                 return;
             }
-            "title" => {
-                conv.state.title = conv.extract_metadata_arg(&cmd);
-                return;
-            }
-            "author" => {
-                conv.state.author = conv.extract_metadata_arg(&cmd);
-                return;
-            }
-            "date" => {
-                conv.state.date = conv.extract_metadata_arg(&cmd);
+            "title" | "author" | "date" => {
+                record_metadata_command(conv, base_name, &cmd);
                 return;
             }
             "newcommand" | "renewcommand" | "providecommand" => {
@@ -865,6 +1691,9 @@ pub fn convert_command(conv: &mut LatexConverter, elem: SyntaxElement, output: &
 
     // Handle document commands
     match base_name {
+        "title" | "author" | "date" if !matches!(conv.state.mode, ConversionMode::Math) => {
+            record_metadata_command(conv, base_name, &cmd);
+        }
         // Section commands - Part gets special formatting with Roman numerals
         "part" => {
             // `\part*` keeps the part layout but drops the number entirely, so
@@ -873,15 +1702,51 @@ pub fn convert_command(conv: &mut LatexConverter, elem: SyntaxElement, output: &
                 conv.pending_section = Some(PendingSection::Part);
                 return;
             }
+            let has_chapters = section_base_level(conv.state.document_class.as_deref()) > 0;
+            let suppressed = conv.counter_sync.secnumdepth.is_some_and(|d| {
+                super::engine::latex_section_level("part", has_chapters)
+                    .is_some_and(|lvl| lvl > d)
+            });
             let title = conv
                 .convert_required_arg(&cmd, 0)
                 .or_else(|| conv.get_required_arg(&cmd, 0));
-            let part_num = conv.state.next_counter("part");
-            let roman = to_roman_numeral(part_num as usize);
+            if suppressed {
+                output.push_str("\n#v(2em)\n");
+                output.push_str("#align(center)[\n");
+                if let Some(t) = title {
+                    let _ = writeln!(output, "  #text(2em, weight: \"bold\")[{}]", t);
+                }
+                output.push_str("]\n");
+                output.push_str("#v(2em)\n\n");
+                return;
+            }
             output.push_str("\n#v(2em)\n");
             output.push_str("#align(center)[\n");
-            let _ = writeln!(output, "  #text(1.2em)[Part {}]", roman);
-            let _ = writeln!(output, "  #v(0.5em)");
+            if let Some(expr) = conv.counter_sync.pending_dynamic_part_expr.take() {
+                let _ = conv.state.next_counter("part");
+                conv.counter_sync.part_counter_dynamic = true;
+                let p_here =
+                    super::counter_sync::typst_page_expr_here(conv.counter_sync.in_document_mode);
+                let _ = writeln!(
+                    output,
+                    "  #text(1.2em)[Part #context {{ let p = {p_here}; let _v = {expr}; if _v > 0 {{ numbering(\"I\", _v) }} }}]"
+                );
+                let _ = writeln!(
+                    output,
+                    "  #context {{ let p = {p_here}; counter(\"_tylax_part\").update(calc.max(0, {expr})); }}"
+                );
+            } else if conv.counter_sync.part_counter_dynamic {
+                let _ = conv.state.next_counter("part");
+                output.push_str("  #counter(\"_tylax_part\").step()\n");
+                output.push_str(
+                    "  #text(1.2em)[Part #context { let _v = counter(\"_tylax_part\").get().first(); if _v > 0 { numbering(\"I\", _v) } }]\n",
+                );
+            } else {
+                let part_num = conv.state.next_counter("part");
+                let roman = to_roman_numeral(part_num as usize);
+                let _ = writeln!(output, "  #text(1.2em)[Part {}]", roman);
+            }
+            output.push_str("  #v(0.5em)\n");
             if let Some(t) = title {
                 let _ = writeln!(output, "  #text(2em, weight: \"bold\")[{}]", t);
             }
@@ -893,28 +1758,25 @@ pub fn convert_command(conv: &mut LatexConverter, elem: SyntaxElement, output: &
                 conv.pending_section = Some(PendingSection::Heading { level: 0 });
                 return;
             }
-            let title = conv.get_required_arg(&cmd, 0).unwrap_or_default();
-            output.push('\n');
-            output.push_str("= ");
-            output.push_str(&title);
-            output.push('\n');
+            let title = conv.convert_required_arg(&cmd, 0).unwrap_or_default();
+            emit_heading_with_counter_state(conv, "chapter", 0, title.trim(), output);
         }
         // Sectioning - depth relative to the document class (see section_base_level)
         "section" => {
             let base = section_base_level(conv.state.document_class.as_deref());
-            convert_section(conv, &cmd, base, output);
+            convert_section(conv, "section", &cmd, base, output);
         }
         "subsection" => {
             let base = section_base_level(conv.state.document_class.as_deref());
-            convert_section(conv, &cmd, base + 1, output);
+            convert_section(conv, "subsection", &cmd, base + 1, output);
         }
         "subsubsection" => {
             let base = section_base_level(conv.state.document_class.as_deref());
-            convert_section(conv, &cmd, base + 2, output);
+            convert_section(conv, "subsubsection", &cmd, base + 2, output);
         }
         "paragraph" => {
             let base = section_base_level(conv.state.document_class.as_deref());
-            convert_section(conv, &cmd, base + 3, output);
+            convert_section(conv, "paragraph", &cmd, base + 3, output);
         }
         "subparagraph" => {
             if takes_section_star(conv, &cmd) {
@@ -977,10 +1839,24 @@ pub fn convert_command(conv: &mut LatexConverter, elem: SyntaxElement, output: &
             super::context::emit_typst_emph(&content, output);
         }
         "texttt" | "tt" => {
-            let content = conv
-                .get_required_texttt_arg(&cmd, 0)
-                .unwrap_or_default();
-            let _ = write!(output, "`{}`", content);
+            if let Some(clause) = cmd
+                .syntax()
+                .children()
+                .find(super::context::is_required_clause)
+            {
+                if super::utils::texttt_clause_needs_ordered_conversion(
+                    &clause,
+                    &conv.counter_sync.ops,
+                ) {
+                    emit_texttt_clause_in_order(conv, &clause, true, output);
+                } else {
+                    let content =
+                        super::utils::extract_texttt_content(&clause, &conv.counter_sync.ops);
+                    emit_typst_raw_inline(content.trim(), output);
+                }
+            } else {
+                output.push_str("``");
+            }
         }
         "underline" => {
             // In math, `#underline[…]` takes its argument as markup; T -> L then
@@ -1008,7 +1884,13 @@ pub fn convert_command(conv: &mut LatexConverter, elem: SyntaxElement, output: &
         }
         "text" | "textrm" | "textup" | "textnormal" => {
             if let Some(arg) = conv.get_required_arg(&cmd, 0) {
-                if conv.in_math_text_block {
+                let has_op_handle = conv.get_required_arg_with_braces(&cmd, 0).is_some_and(|raw| {
+                    raw.contains("\\tylaxop") && conv.counter_sync.ops.contains_handle_in(&raw)
+                });
+                if has_op_handle {
+                    let converted = conv.convert_required_arg(&cmd, 0).unwrap_or_default();
+                    output.push_str(&converted);
+                } else if conv.in_math_text_block {
                     super::context::push_escaped_typst_text(&arg, output);
                 } else {
                     output.push_str(&arg);
@@ -1051,9 +1933,21 @@ pub fn convert_command(conv: &mut LatexConverter, elem: SyntaxElement, output: &
                         output.push(')');
                     }
                     // A page reference renders as a bare number either way.
-                    ReferenceType::Page => output.push_str(&reference_to_typst(&reference)),
+                    ReferenceType::Page => {
+                        if conv.counter_sync.in_document_mode {
+                            let _ = write!(
+                                output,
+                                "#_tylax_pageref({})",
+                                crate::features::refs::typst_label(&reference.target)
+                            );
+                        } else {
+                            output.push_str(&reference_to_typst(&reference));
+                        }
+                    }
                     _ => {
-                        strip_trailing_ref_supplement(output);
+                        if !conv.counter_sync.synthetic_ref_labels.contains(&reference.target) {
+                            strip_trailing_ref_supplement(output);
+                        }
                         conv.prose_url.on_output_truncated(output, output.len());
                         output.push_str(&reference_to_typst(&reference));
                     }
@@ -1130,15 +2024,60 @@ pub fn convert_command(conv: &mut LatexConverter, elem: SyntaxElement, output: &
 
         // Footnotes
         "footnote" => {
+            // Capture outer footnote metadata before converting body so nested
+            // `\footnote[...]` or `\renewcommand{\thefootnote}` inside `[content]`
+            // cannot consume or clobber the enclosing footnote's state.
+            let spec = capture_footnote_spec(conv, &cmd, true);
+
+            // Inside an enclosing footnote body, LaTeX prints only the depth-1 nested mark
+            // (and steps/updates the footnote counter plus side effects for all depths)
+            // without emitting an inner footnote entry in the footer.
+            if conv.counter_sync.footnote_depth > 0 {
+                emit_footnote_mark(conv, spec, conv.counter_sync.footnote_depth == 1, output);
+                if let Some(clause) = cmd
+                    .syntax()
+                    .children()
+                    .find(super::context::is_required_clause)
+                {
+                    emit_discarded_body_side_effects(conv, &clause, output);
+                }
+                return;
+            }
+
+            let saved_fn_fmt = conv.counter_sync.footnote_format.clone();
+            conv.counter_sync.footnote_depth += 1;
             let content = conv.convert_required_arg(&cmd, 0).unwrap_or_default();
-            let _ = write!(output, "#footnote[{}]", content);
+            conv.counter_sync.footnote_depth = conv.counter_sync.footnote_depth.saturating_sub(1);
+            conv.counter_sync.footnote_format = saved_fn_fmt;
+
+            emit_footnote_with_spec(conv, spec, &content, false, output);
         }
         "footnotetext" => {
-            let content = conv.convert_required_arg(&cmd, 0).unwrap_or_default();
-            let _ = write!(output, "#footnote[{}]", content);
+            let spec = capture_footnote_spec(conv, &cmd, false);
+            if let Some(clause) = cmd
+                .syntax()
+                .children()
+                .find(super::context::is_required_clause)
+            {
+                if conv.counter_sync.footnote_depth > 0 {
+                    emit_discarded_body_side_effects(conv, &clause, output);
+                } else {
+                    let saved_fn_fmt = conv.counter_sync.footnote_format.clone();
+                    conv.counter_sync.footnote_depth += 1;
+                    let content = conv.convert_required_arg(&cmd, 0).unwrap_or_default();
+                    conv.counter_sync.footnote_depth =
+                        conv.counter_sync.footnote_depth.saturating_sub(1);
+                    conv.counter_sync.footnote_format = saved_fn_fmt;
+                    emit_footnotetext(conv, spec, &content, output);
+                }
+            } else {
+                conv.counter_sync.pending_footnotetext =
+                    Some(super::counter_sync::PendingFootnotetext { spec });
+            }
         }
         "footnotemark" => {
-            output.push_str("#super[]");
+            let spec = capture_footnote_spec(conv, &cmd, true);
+            emit_footnote_mark(conv, spec, conv.counter_sync.footnote_depth <= 1, output);
         }
 
         // Graphics - use images module for proper parsing
@@ -1181,10 +2120,34 @@ pub fn convert_command(conv: &mut LatexConverter, elem: SyntaxElement, output: &
             }
             match conv.state.current_env() {
                 EnvironmentContext::Enumerate => {
-                    // Keep the `+` marker; render a custom `\item[..]` label in
-                    // the body.
+                    // Fallback when `\item` is visited outside direct `enumerate`
+                    // children: keep custom `\item[..]` visible without consuming
+                    // the next item number, and switch to `N. ` when needed.
                     if let Some(label) = conv.convert_optional_arg(&cmd, 0) {
-                        let _ = write!(output, "+ {} ", label);
+                        if let Some(state) = conv.counter_sync.enum_levels.last_mut() {
+                            state.force_explicit_number = true;
+                        }
+                        let _ = write!(output, "- {} ", label);
+                    } else if let Some(state) = conv.counter_sync.enum_levels.last_mut() {
+                        let prev_next = state.typst_next;
+                        let force_explicit = state.force_explicit_number;
+                        let (target, had_override) = match state.override_current.take() {
+                            Some(cur) => (cur.saturating_add(1), true),
+                            None => (prev_next, false),
+                        };
+                        state.typst_next = target.saturating_add(1);
+                        let marker = if target >= 0
+                            && (force_explicit || (had_override && target != prev_next))
+                        {
+                            state.force_explicit_number = false;
+                            format!("{target}. ")
+                        } else if target < 0 {
+                            state.force_explicit_number = true;
+                            "- ".to_string()
+                        } else {
+                            "+ ".to_string()
+                        };
+                        output.push_str(&marker);
                     } else {
                         output.push_str("+ ");
                     }
@@ -1335,8 +2298,16 @@ pub fn convert_command(conv: &mut LatexConverter, elem: SyntaxElement, output: &
                 let _ = write!(output, "{accent}({arg}) ");
             }
         }
-        // Equation numbering is Typst's to decide.
-        "nonumber" | "notag" if matches!(conv.state.mode, ConversionMode::Math) => {}
+        // Propagate `\nonumber` / `\notag` so multi-row aligned math drops the row number,
+        // without changing inline/standalone math output length (`trailing_script` primes).
+        "nonumber" | "notag" if matches!(conv.state.mode, ConversionMode::Math) => {
+            if matches!(
+                conv.state.current_env(),
+                EnvironmentContext::Align | EnvironmentContext::Equation
+            ) {
+                output.push_str(super::context::NONUMBER_SENTINEL);
+            }
+        }
         "cr" if matches!(conv.state.mode, ConversionMode::Math)
             || matches!(conv.state.current_env(), EnvironmentContext::Tabular) =>
         {
@@ -1470,12 +2441,18 @@ pub fn convert_command(conv: &mut LatexConverter, elem: SyntaxElement, output: &
 
         // Equation tag (custom numbering)
         "tag" | "tag*" => {
-            // \tag{label} - custom equation number
-            // In Typst, we can simulate this with right-aligned text
-            if let Some(content) = conv.convert_required_arg(&cmd, 0) {
-                // Use #h(1fr) to push to the right, wrap in parentheses
-                let _ = write!(output, " #h(1fr) \"({})\"", content.trim());
+            if base_name == "tag" && has_unbraced_star_arg(&cmd) {
+                conv.pending_tag_star = true;
+                return;
             }
+            let starred = base_name == "tag*";
+            let raw = conv.get_required_text_arg(&cmd, 0);
+            let fallback = if raw.as_deref().and_then(latex_text_to_typst_string).is_none() {
+                convert_text_arg(conv, &cmd, 0)
+            } else {
+                String::new()
+            };
+            emit_math_tag(conv, raw.as_deref(), &fallback, starred, output);
         }
 
         // With no argument pattern in mitex, siunitx's braced groups arrive as
@@ -3240,15 +4217,44 @@ pub fn convert_command(conv: &mut LatexConverter, elem: SyntaxElement, output: &
         }
 
         // Page breaks
-        "newpage" | "clearpage" | "cleardoublepage" => {
+        "newpage" | "clearpage" => {
             output.push_str("\n#pagebreak()\n");
+        }
+        "cleardoublepage" => {
+            if conv.counter_sync.is_twoside {
+                let p_here =
+                    super::counter_sync::typst_page_expr_here(conv.counter_sync.in_document_mode);
+                let _ = write!(
+                    output,
+                    "\n#pagebreak(weak: true)\n#context {{ if calc.even({p_here}) {{ [#box()#pagebreak()] }} }}\n"
+                );
+            } else {
+                output.push_str("\n#pagebreak(weak: true)\n");
+            }
+        }
+        "pagebreak" => {
+            let opt = conv.get_optional_arg(&cmd, 0);
+            if opt
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(|v| v.is_empty() || v == "4")
+            {
+                output.push_str("\n#pagebreak()\n");
+            }
         }
 
         // Appendix
         "appendix" => {
+            conv.counter_sync.pending_heading_counter_sync = None;
+            conv.counter_sync.pending_dynamic_heading_expr = None;
+            conv.counter_sync.pending_dynamic_heading_counter_sync = None;
+            conv.counter_sync.signed_heading_counters = [0; 5];
+            conv.counter_sync.in_appendix = true;
+            let has_chapters = section_base_level(conv.state.document_class.as_deref()) > 0;
+            let appendix_numbering = if has_chapters { "\"A.1\"" } else { "\"A.\"" };
             output.push_str("\n// Appendix\n");
             output.push_str("#counter(heading).update(0)\n");
-            output.push_str("#set heading(numbering: \"A.\")\n\n");
+            let _ = writeln!(output, "#set heading(numbering: {appendix_numbering})\n");
         }
 
         // Color command (scope-based, hard to convert perfectly)
@@ -3268,7 +4274,7 @@ pub fn convert_command(conv: &mut LatexConverter, elem: SyntaxElement, output: &
 
         // Ignored commands - alignment and layout
         "centering" | "raggedright" | "raggedleft" | "noindent" | "indent"
-        | "pagebreak" | "nopagebreak" | "enlargethispage"
+        | "nopagebreak" | "enlargethispage"
         | "null" | "relax" | "ignorespaces" | "obeylines" | "obeyspaces" | "frenchspacing"
         | "nonfrenchspacing" | "normalfont" | "rmfamily" | "sffamily" | "ttfamily" | "bfseries"
         | "mdseries" | "itshape" | "scshape" | "upshape" | "slshape" | "normalsize" | "tiny"
@@ -3312,8 +4318,19 @@ pub fn convert_command(conv: &mut LatexConverter, elem: SyntaxElement, output: &
             let lookup_name = format!("\\{}", base_name);
             if let Some((prefix, suffix)) = TEXT_FORMAT_COMMANDS.get(lookup_name.as_str()) {
                 if let Some(content) = conv.get_required_arg(&cmd, 0) {
+                    let has_op_handle =
+                        conv.get_required_arg_with_braces(&cmd, 0)
+                            .is_some_and(|raw| {
+                                raw.contains("\\tylaxop")
+                                    && conv.counter_sync.ops.contains_handle_in(&raw)
+                            });
+                    let body = if has_op_handle {
+                        conv.convert_required_arg(&cmd, 0).unwrap_or(content)
+                    } else {
+                        content
+                    };
                     output.push_str(prefix);
-                    output.push_str(&content);
+                    output.push_str(&body);
                     output.push_str(suffix);
                 }
                 return;
@@ -3768,42 +4785,86 @@ fn circled_operator(converted: &str) -> Option<&'static str> {
     })
 }
 
-/// Inner content of the next `ItemCurly` sibling, skipping whitespace.
+fn collect_opt_text_skipping_comments(
+    elem: &mitex_parser::syntax::SyntaxElement,
+    out: &mut String,
+) {
+    use mitex_parser::syntax::{SyntaxElement, SyntaxKind};
+    match elem {
+        SyntaxElement::Token(t) => {
+            if !matches!(
+                t.kind(),
+                SyntaxKind::TokenComment | SyntaxKind::ItemBlockComment
+            ) {
+                out.push_str(t.text());
+            }
+        }
+        SyntaxElement::Node(n) => {
+            if !matches!(
+                n.kind(),
+                SyntaxKind::TokenComment | SyntaxKind::ItemBlockComment
+            ) {
+                for child in n.children_with_tokens() {
+                    collect_opt_text_skipping_comments(&child, out);
+                }
+            }
+        }
+    }
+}
+
+/// Read optional `[options]` and `{class}` siblings after `\documentclass`.
 ///
-/// `\documentclass{..}` / `\usepackage{..}` have no arg pattern in the spec, so
-/// mitex leaves their brace group as a following sibling instead of an argument
-/// clause; this reads it back.
-fn next_curly_sibling_content(node: &mitex_parser::syntax::SyntaxNode) -> Option<String> {
+/// `\documentclass{..}` has no arg pattern in the spec, so mitex leaves its
+/// bracket options (as a flat `TokenLBracket … TokenRBracket` span) and brace
+/// group as following siblings instead of child argument clauses.
+fn next_documentclass_info(
+    node: &mitex_parser::syntax::SyntaxNode,
+) -> (Option<String>, Option<String>) {
     use mitex_parser::syntax::{SyntaxElement, SyntaxKind};
     let mut sib = node.next_sibling_or_token();
-    // A leading optional argument like the `[12pt]` in `\documentclass[12pt]{book}`
-    // is emitted by MiTeX as a flat token span (`TokenLBracket … TokenRBracket`),
-    // not a single node, so skip the balanced bracket run before reading the class
-    // from the following `{book}`. TeX comments between the arguments
-    // (`\documentclass[12pt]% note\n{book}`) are ignorable separators, exactly like
-    // whitespace, so they must not terminate the scan either.
     let mut bracket_depth = 0usize;
+    let mut opts = None;
+    let mut cur_opts = String::new();
     while let Some(s) = sib {
         match s.kind() {
-            SyntaxKind::TokenWhiteSpace
-            | SyntaxKind::TokenLineBreak
-            | SyntaxKind::TokenComment
-            | SyntaxKind::ItemBlockComment => {}
-            SyntaxKind::TokenLBracket => bracket_depth += 1,
-            SyntaxKind::TokenRBracket if bracket_depth > 0 => bracket_depth -= 1,
-            _ if bracket_depth > 0 => {}
+            SyntaxKind::TokenComment | SyntaxKind::ItemBlockComment => {}
+            SyntaxKind::TokenWhiteSpace | SyntaxKind::TokenLineBreak if bracket_depth == 0 => {}
+            SyntaxKind::TokenLBracket => {
+                if bracket_depth == 0 && opts.is_none() {
+                    cur_opts.clear();
+                } else {
+                    cur_opts.push('[');
+                }
+                bracket_depth += 1;
+            }
+            SyntaxKind::TokenRBracket if bracket_depth > 0 => {
+                bracket_depth -= 1;
+                if bracket_depth == 0 {
+                    opts = Some(cur_opts.clone());
+                } else {
+                    cur_opts.push(']');
+                }
+            }
+            _ if bracket_depth > 0 => {
+                if bracket_depth == 1 {
+                    collect_opt_text_skipping_comments(&s, &mut cur_opts);
+                }
+            }
             SyntaxKind::ItemCurly => {
                 if let SyntaxElement::Node(n) = s {
                     let text = n.text().to_string();
-                    return Some(text.trim_matches(|c| c == '{' || c == '}').to_string());
+                    return (
+                        opts,
+                        Some(text.trim_matches(|c| c == '{' || c == '}').to_string()),
+                    );
                 }
-                return None;
+                return (opts, None);
             }
-            _ => return None,
+            _ => return (opts, None),
         }
         sib = s.next_sibling_or_token();
     }
-    None
+    (opts, None)
 }
 
 /// Start collecting a siunitx command's braced arguments. If mitex happened to
@@ -3903,16 +4964,6 @@ fn strip_trailing_ref_supplement(output: &mut String) {
     }
 }
 
-/// `\section`'s Typst heading depth for a document class. report/book/memoir put
-/// `\chapter` at depth 1, so their `\section` is depth 2 (`==`); everything else
-/// (article, or an undetected class) treats `\section` as depth 1 (`=`).
-pub(super) fn section_base_level(class: Option<&str>) -> u8 {
-    u8::from(matches!(
-        class,
-        Some("report") | Some("book") | Some("memoir")
-    ))
-}
-
 /// Render the title of a starred sectioning command.
 ///
 /// The starred forms suppress numbering, which Typst's `=` shorthand cannot
@@ -3955,20 +5006,29 @@ fn takes_section_star(conv: &LatexConverter, cmd: &CmdItem) -> bool {
     conv.get_required_arg(cmd, 0).as_deref().map(str::trim) == Some("*")
 }
 
+/// Whether `cmd`'s first argument is a bare `*` modifier (not braced `{*}`),
+/// distinguishing `\tag*{...}` from `\tag{*}`.
+fn has_unbraced_star_arg(cmd: &CmdItem) -> bool {
+    cmd.syntax()
+        .children()
+        .find(|c| c.kind() == SyntaxKind::ClauseArgument)
+        .is_some_and(|arg| arg.text().to_string().trim() == "*")
+}
+
 /// Convert section heading with proper level
-fn convert_section(conv: &mut LatexConverter, cmd: &CmdItem, level: u8, output: &mut String) {
+fn convert_section(
+    conv: &mut LatexConverter,
+    cmd_name: &str,
+    cmd: &CmdItem,
+    level: u8,
+    output: &mut String,
+) {
     if takes_section_star(conv, cmd) {
         conv.pending_section = Some(PendingSection::Heading { level });
         return;
     }
 
     if let Some(title) = conv.convert_required_arg(cmd, 0) {
-        output.push('\n');
-        for _ in 0..=level {
-            output.push('=');
-        }
-        output.push(' ');
-        output.push_str(title.trim());
-        output.push('\n');
+        emit_heading_with_counter_state(conv, cmd_name, level, title.trim(), output);
     }
 }

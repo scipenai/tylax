@@ -6,7 +6,7 @@ use mitex_parser::syntax::{CmdItem, EnvItem, FormulaItem, SyntaxElement, SyntaxK
 use rowan::ast::AstNode;
 use std::fmt::Write;
 
-use super::context::{ConversionMode, LatexConverter, TrailingScript};
+use super::context::{ConversionMode, EnvironmentContext, LatexConverter, TrailingScript};
 use super::environment::{convert_array_with_delim, convert_matrix_with_delim};
 use super::utils::{
     brackets_balanced, has_more_open_braces, protect_top_level_comma, scan_brackets,
@@ -90,6 +90,40 @@ pub fn convert_curly(conv: &mut LatexConverter, elem: SyntaxElement, output: &mu
         } else {
             output.push_str(&op_call);
         }
+        conv.trailing_script = None;
+        return;
+    }
+
+    if std::mem::take(&mut conv.pending_tag_star) {
+        let raw = node.text().to_string();
+        let raw_trimmed = raw.trim();
+        let raw_inner = raw_trimmed
+            .strip_prefix('{')
+            .and_then(|s| s.strip_suffix('}'))
+            .unwrap_or(raw_trimmed);
+        let fallback = if super::markup::latex_text_to_typst_string_compat(raw_inner).is_none() {
+            let previous_mode = conv.state.mode;
+            let previous_block = conv.in_math_text_block;
+            conv.state.mode = ConversionMode::Text;
+            conv.in_math_text_block = true;
+            conv.state.push_env(EnvironmentContext::None);
+            let mut text = String::new();
+            for child in node.children_with_tokens() {
+                if !matches!(
+                    child.kind(),
+                    SyntaxKind::TokenLBrace | SyntaxKind::TokenRBrace
+                ) {
+                    conv.visit_element(child, &mut text);
+                }
+            }
+            conv.state.pop_env();
+            conv.state.mode = previous_mode;
+            conv.in_math_text_block = previous_block;
+            text
+        } else {
+            String::new()
+        };
+        super::markup::emit_math_tag(conv, Some(raw_inner), &fallback, true, output);
         conv.trailing_script = None;
         return;
     }

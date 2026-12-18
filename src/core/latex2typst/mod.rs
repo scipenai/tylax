@@ -5,6 +5,7 @@
 //! the AST to generate Typst code.
 
 pub mod context;
+mod counter_sync;
 mod delimiters;
 pub mod engine;
 mod environment;
