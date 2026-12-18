@@ -4261,6 +4261,16 @@ pub fn convert_command(conv: &mut LatexConverter, elem: SyntaxElement, output: &
         // accompany a manual `thebibliography` and must not force `Mixed`.
         "bibliography" | "addbibresource" | "bibdata" | "printbibliography" => {
             conv.citations.saw_external_bib = true;
+            // Only commands whose syntax accepts a required braced argument may consume a
+            // following sibling brace group; an argumentless `\printbibliography` followed by
+            // grouped prose must leave that prose alone. `\bibliographystyle` is deliberately
+            // not included here: its separate residue is documented outside this fix.
+            if matches!(base_name, "bibliography" | "addbibresource" | "bibdata")
+                && conv.get_required_arg(&cmd, 0).is_none()
+                && next_curly_sibling_content(cmd.syntax()).is_some()
+            {
+                conv.discard_next_curly_arg = true;
+            }
         }
 
         // Ignored commands - alignment and layout
