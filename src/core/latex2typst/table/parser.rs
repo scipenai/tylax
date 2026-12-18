@@ -79,72 +79,57 @@ impl TableGridParser {
         // Attach pending hlines
         row.hlines_before.append(&mut self.pending_hlines);
 
+        // Coverage from previous rows applies to this row. Decrement it once
+        // per processed row, even when the row is short and omits trailing
+        // placeholders for covered columns. Cells authored in this row create
+        // coverage for following rows only.
+        let previous_coverage = std::mem::take(&mut self.col_coverage);
+        let mut next_coverage: Vec<usize> = previous_coverage
+            .iter()
+            .map(|remaining| remaining.saturating_sub(1))
+            .collect();
+
         let mut input_idx = 0;
         let mut current_col = 0;
 
         while input_idx < raw_cells.len() {
-            // Ensure col_coverage is large enough
-            if current_col >= self.col_coverage.len() {
-                self.col_coverage.resize(current_col + 1, 0);
+            let covered = previous_coverage.get(current_col).copied().unwrap_or(0) > 0;
+            let raw = &raw_cells[input_idx];
+            let cell = GridCell::parse(raw);
+            let span = cell.colspan.max(1);
+
+            if current_col + span > next_coverage.len() {
+                next_coverage.resize(current_col + span, 0);
             }
 
-            if self.col_coverage[current_col] > 0 {
-                // Column is covered by a previous multirow.
-                // Check if the input contains a multi-column placeholder (e.g., \multicolumn{2}{c}{}).
-                // We must advance current_col by the placeholder's span to correctly align subsequent data.
-                let raw = &raw_cells[input_idx];
-                let cell = GridCell::parse(raw);
-
-                // Decrement coverage for active columns.
-                // If a column wasn't covered but is spanned by the placeholder, we ignore it
-                // as it suggests a malformed table structure.
-                let span = cell.colspan;
-
-                for i in 0..span {
-                    if current_col + i < self.col_coverage.len()
-                        && self.col_coverage[current_col + i] > 0
-                    {
-                        self.col_coverage[current_col + i] -= 1;
-                    }
-                }
-
-                // Consume the placeholder cell from input
-                // but DO NOT emit a cell - Typst handles the spanned area
+            if covered {
+                // Column is covered by a previous multirow. Consume the
+                // placeholder (e.g., `&` or `\multicolumn{2}{c}{}`) without
+                // emitting a cell; Typst handles the spanned area.
                 input_idx += 1;
                 current_col += span;
             } else {
-                // Not covered, process the input cell
-                let raw = &raw_cells[input_idx];
-                let cell = GridCell::parse(raw);
-
-                // Update coverage for future rows
                 let rows_to_cover = cell.rowspan.saturating_sub(1);
-
-                // Ensure coverage vec size
-                if current_col + cell.colspan > self.col_coverage.len() {
-                    self.col_coverage.resize(current_col + cell.colspan, 0);
-                }
-
-                // Mark coverage for all columns this cell spans
-                for i in 0..cell.colspan {
-                    self.col_coverage[current_col + i] = rows_to_cover;
+                for i in 0..span {
+                    // Preserve an active rowspan if a malformed colspan overlaps it.
+                    next_coverage[current_col + i] =
+                        next_coverage[current_col + i].max(rows_to_cover);
                 }
 
                 // Add cell to row (handle backslash artifacts)
                 if raw != "\\" {
-                    row.cells.push(cell.clone());
+                    row.cells.push(cell);
                 } else {
                     row.cells.push(GridCell::empty());
                 }
 
                 input_idx += 1;
-                current_col += cell.colspan;
+                current_col += span;
             }
         }
 
-        if !row.cells.is_empty() || !row.hlines_before.is_empty() {
-            self.rows.push(row);
-        }
+        self.col_coverage = next_coverage;
+        self.rows.push(row);
     }
 
     /// Whether the source declared any rule of its own, horizontal or vertical.
@@ -158,9 +143,10 @@ impl TableGridParser {
     pub fn generate_typst(&self, col_count: usize) -> String {
         use std::fmt::Write;
         let mut output = String::new();
+        let columns = col_count.max(1);
 
         // Generate columns spec
-        let col_tuple: Vec<&str> = vec!["auto"; col_count.max(1)];
+        let col_tuple: Vec<&str> = vec!["auto"; columns];
         let _ = writeln!(output, "#table(");
         let _ = writeln!(output, "    columns: ({}),", col_tuple.join(", "));
 
@@ -185,16 +171,52 @@ impl TableGridParser {
             let _ = writeln!(output, "    align: ({}),", aligns.join(", "));
         }
 
-        // Generate rows
-        for row in &self.rows {
+        // Generate rows. Typst fills a table row-major, so a row with fewer cells than the
+        // declared column count wraps the next logical row's cells into the same grid row.
+        // LaTeX instead leaves the remaining columns of that row empty; emit explicit empty
+        // cells for those free trailing slots so the declared grid is preserved. Empty logical
+        // rows (including rows whose columns are all covered by active rowspans) are preserved
+        // by padding their free slots rather than being dropped.
+        let mut occupied = vec![vec![false; columns]; self.rows.len()];
+        for (row_index, row) in self.rows.iter().enumerate() {
             // Emit hlines before this row
             for hline in &row.hlines_before {
                 let _ = writeln!(output, "    {},", hline.to_typst());
             }
 
-            // Emit cells
-            if !row.cells.is_empty() {
-                let cells_str: Vec<String> = row.cells.iter().map(|c| c.to_typst()).collect();
+            // Emit cells (and explicit padding for free trailing slots)
+            let mut cells_str: Vec<String> = row.cells.iter().map(|c| c.to_typst()).collect();
+            let mut column = 0usize;
+            for cell in &row.cells {
+                while column < columns && occupied[row_index][column] {
+                    column += 1;
+                }
+                if column >= columns {
+                    break;
+                }
+                let colspan = cell.colspan.max(1);
+                let rowspan = cell.rowspan.max(1);
+                for dr in 0..rowspan {
+                    let target_row = row_index + dr;
+                    if target_row >= occupied.len() {
+                        break;
+                    }
+                    for dc in 0..colspan {
+                        let target_col = column + dc;
+                        if target_col < columns {
+                            occupied[target_row][target_col] = true;
+                        }
+                    }
+                }
+                column += colspan;
+            }
+            let padding = (column..columns)
+                .filter(|&slot| !occupied[row_index][slot])
+                .count();
+            for _ in 0..padding {
+                cells_str.push("[]".to_string());
+            }
+            if !cells_str.is_empty() {
                 let _ = writeln!(output, "    {},", cells_str.join(", "));
             }
         }
@@ -267,9 +289,16 @@ pub fn parse_with_grid_parser(
     let mut parser = TableGridParser::new(alignments);
     parser.set_vlines(vlines);
 
-    for row_str in content.split("|||ROW|||") {
+    let segments: Vec<&str> = content.split("|||ROW|||").collect();
+    let last_index = segments.len().saturating_sub(1);
+    for (index, row_str) in segments.into_iter().enumerate() {
         let row_str = row_str.trim();
         if row_str.is_empty() {
+            // An interior empty segment is an empty logical row; the final
+            // empty segment is just the terminator after the last `\\`.
+            if index < last_index {
+                parser.process_row(Vec::new());
+            }
             continue;
         }
 
