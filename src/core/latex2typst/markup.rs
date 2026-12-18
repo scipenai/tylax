@@ -300,15 +300,6 @@ fn format_lap_arg(conv: &mut LatexConverter, cmd: &CmdItem) -> (String, bool) {
     (format!("${inner}$"), true)
 }
 
-fn emit_typst_raw_inline(text: &str, output: &mut String) {
-    if text.contains('`') {
-        let escaped = super::utils::escape_typst_raw_string_lit(text);
-        let _ = write!(output, "#raw({escaped});");
-    } else {
-        let _ = write!(output, "`{text}`");
-    }
-}
-
 fn flush_texttt_raw(
     lit_buf: &mut String,
     trim_outer: bool,
@@ -1852,7 +1843,7 @@ pub fn convert_command(conv: &mut LatexConverter, elem: SyntaxElement, output: &
                 } else {
                     let content =
                         super::utils::extract_texttt_content(&clause, &conv.counter_sync.ops);
-                    emit_typst_raw_inline(content.trim(), output);
+                    super::utils::emit_typst_raw_inline(content.trim(), output);
                 }
             } else {
                 output.push_str("``");
@@ -3458,32 +3449,32 @@ pub fn convert_command(conv: &mut LatexConverter, elem: SyntaxElement, output: &
         "`" => {
             // grave accent
             let content = text_accent_base(conv, &cmd);
-            output.push_str(&apply_text_accent(&content, '`'));
+            output.push_str(&super::utils::apply_text_accent(&content, '`'));
         }
         "'" => {
             // acute accent
             let content = text_accent_base(conv, &cmd);
-            output.push_str(&apply_text_accent(&content, '\''));
+            output.push_str(&super::utils::apply_text_accent(&content, '\''));
         }
         "^" => {
             // circumflex
             let content = text_accent_base(conv, &cmd);
-            output.push_str(&apply_text_accent(&content, '^'));
+            output.push_str(&super::utils::apply_text_accent(&content, '^'));
         }
         "~" => {
             // tilde
             let content = text_accent_base(conv, &cmd);
-            output.push_str(&apply_text_accent(&content, '~'));
+            output.push_str(&super::utils::apply_text_accent(&content, '~'));
         }
         "\"" => {
             // umlaut
             let content = text_accent_base(conv, &cmd);
-            output.push_str(&apply_text_accent(&content, '"'));
+            output.push_str(&super::utils::apply_text_accent(&content, '"'));
         }
         "c" => {
             // cedilla
             let content = text_accent_base(conv, &cmd);
-            output.push_str(&apply_cedilla(&content));
+            output.push_str(&super::utils::apply_cedilla(&content));
         }
 
         // Color commands (using parse_color_expression for proper color mapping)
@@ -4658,114 +4649,6 @@ fn text_accent_base(conv: &mut LatexConverter, cmd: &CmdItem) -> String {
         "\\j" => "j".to_string(),
         r if r.starts_with('\\') => conv.convert_required_arg(cmd, 0).unwrap_or_default(),
         _ => raw,
-    }
-}
-
-/// Apply a text accent to the leading character while preserving any suffix.
-fn apply_text_accent(content: &str, accent: char) -> String {
-    let mut chars = content.chars();
-    let Some(c) = chars.next() else {
-        return String::new();
-    };
-    let rest = chars.as_str();
-    let composed = match accent {
-        '`' => match c {
-            'a' => Some('à'),
-            'e' => Some('è'),
-            'i' => Some('ì'),
-            'o' => Some('ò'),
-            'u' => Some('ù'),
-            'A' => Some('À'),
-            'E' => Some('È'),
-            'I' => Some('Ì'),
-            'O' => Some('Ò'),
-            'U' => Some('Ù'),
-            _ => None,
-        },
-        '\'' => match c {
-            'a' => Some('á'),
-            'e' => Some('é'),
-            'i' => Some('í'),
-            'o' => Some('ó'),
-            'u' => Some('ú'),
-            'y' => Some('ý'),
-            'A' => Some('Á'),
-            'E' => Some('É'),
-            'I' => Some('Í'),
-            'O' => Some('Ó'),
-            'U' => Some('Ú'),
-            'Y' => Some('Ý'),
-            _ => None,
-        },
-        '^' => match c {
-            'a' => Some('â'),
-            'e' => Some('ê'),
-            'i' => Some('î'),
-            'o' => Some('ô'),
-            'u' => Some('û'),
-            'A' => Some('Â'),
-            'E' => Some('Ê'),
-            'I' => Some('Î'),
-            'O' => Some('Ô'),
-            'U' => Some('Û'),
-            _ => None,
-        },
-        '~' => match c {
-            'a' => Some('ã'),
-            'n' => Some('ñ'),
-            'o' => Some('õ'),
-            'A' => Some('Ã'),
-            'N' => Some('Ñ'),
-            'O' => Some('Õ'),
-            _ => None,
-        },
-        '"' => match c {
-            'a' => Some('ä'),
-            'e' => Some('ë'),
-            'i' => Some('ï'),
-            'o' => Some('ö'),
-            'u' => Some('ü'),
-            'y' => Some('ÿ'),
-            'A' => Some('Ä'),
-            'E' => Some('Ë'),
-            'I' => Some('Ï'),
-            'O' => Some('Ö'),
-            'U' => Some('Ü'),
-            _ => None,
-        },
-        _ => None,
-    };
-    match composed {
-        Some(ch) => {
-            let mut out = String::with_capacity(ch.len_utf8() + rest.len());
-            out.push(ch);
-            out.push_str(rest);
-            out
-        }
-        None => content.to_string(),
-    }
-}
-
-/// Apply cedilla to the leading character while preserving any suffix.
-fn apply_cedilla(content: &str) -> String {
-    let mut chars = content.chars();
-    let Some(c) = chars.next() else {
-        return String::new();
-    };
-    let rest = chars.as_str();
-    let composed = match c {
-        'c' => Some('ç'),
-        'C' => Some('Ç'),
-        _ => None,
-    };
-    match composed {
-        Some(ch) => {
-            let mut out = String::with_capacity(ch.len_utf8() + rest.len());
-            out.push(ch);
-            out.push_str(rest);
-            out
-        }
-        None => content.to_string(),
     }
 }
 

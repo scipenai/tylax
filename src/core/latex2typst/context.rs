@@ -650,13 +650,17 @@ impl ConversionState {
     }
 }
 
-/// Text of a `#set document(...)` string: strip Typst markup escapes
-/// (`\@`, `\/`) that are not valid string escapes, then escape `\` and `"`.
+/// Escape `\` and `"` for a Typst `#set document(...)` string literal.
+fn escape_document_string(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Text of a `#set document(...)` string when falling back to converted
+/// Typst markup (`self.state.title` / `self.state.author`): strip Typst
+/// markup escapes (`\@`, `\/`) that are not valid string escapes, then escape
+/// `\` and `"`.
 fn metadata_string(text: &str) -> String {
-    text.replace("\\@", "@")
-        .replace("\\/", "/")
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
+    escape_document_string(&text.replace("\\@", "@").replace("\\/", "/"))
 }
 
 /// Escape Typst markup syntax characters in literal text emitted inside an
@@ -4171,6 +4175,18 @@ impl LatexConverter {
     pub fn build_document(&self, content: String) -> String {
         let mut doc = String::new();
 
+        let fallback_title = || {
+            self.state
+                .title
+                .clone()
+                .map(|t| (t.clone(), metadata_string(&t)))
+        };
+        let fallback_author = || {
+            self.state
+                .author
+                .clone()
+                .map(|a| (a.clone(), metadata_string(&a)))
+        };
         let (resolved_title, resolved_author, resolved_date) =
             if self.counter_sync.metadata_title_raw.is_some()
                 || self.counter_sync.metadata_author_raw.is_some()
@@ -4179,37 +4195,39 @@ impl LatexConverter {
                 let mut fnsym = 0usize;
                 let title = self.counter_sync.metadata_title_raw.as_deref().map(|raw| {
                     let (rendered, plain) = super::utils::convert_metadata_text(raw, &mut fnsym);
-                    (rendered.trim().to_string(), plain.trim().to_string())
+                    (
+                        rendered.trim().to_string(),
+                        escape_document_string(plain.trim()),
+                    )
                 });
                 let author = self.counter_sync.metadata_author_raw.as_deref().map(|raw| {
                     let (rendered, plain) = super::utils::convert_metadata_text(raw, &mut fnsym);
-                    (rendered.trim().to_string(), plain.trim().to_string())
+                    (
+                        rendered.trim().to_string(),
+                        escape_document_string(plain.trim()),
+                    )
                 });
                 let date = self.counter_sync.metadata_date_raw.as_deref().map(|raw| {
                     let (rendered, _) = super::utils::convert_metadata_text(raw, &mut fnsym);
                     rendered.trim().to_string()
                 });
                 (
-                    title.or_else(|| self.state.title.clone().map(|t| (t.clone(), t))),
-                    author.or_else(|| self.state.author.clone().map(|a| (a.clone(), a))),
+                    title.or_else(fallback_title),
+                    author.or_else(fallback_author),
                     date.or_else(|| self.state.date.clone()),
                 )
             } else {
-                (
-                    self.state.title.clone().map(|t| (t.clone(), t)),
-                    self.state.author.clone().map(|a| (a.clone(), a)),
-                    self.state.date.clone(),
-                )
+                (fallback_title(), fallback_author(), self.state.date.clone())
             };
 
         // Document metadata
         if resolved_title.is_some() || resolved_author.is_some() {
             doc.push_str("#set document(\n");
-            if let Some((_, ref plain)) = resolved_title {
-                let _ = writeln!(doc, "  title: \"{}\",", metadata_string(plain));
+            if let Some((_, ref doc_str)) = resolved_title {
+                let _ = writeln!(doc, "  title: \"{}\",", doc_str);
             }
-            if let Some((_, ref plain)) = resolved_author {
-                let _ = writeln!(doc, "  author: \"{}\",", metadata_string(plain));
+            if let Some((_, ref doc_str)) = resolved_author {
+                let _ = writeln!(doc, "  author: \"{}\",", doc_str);
             }
             doc.push_str(")\n\n");
         }

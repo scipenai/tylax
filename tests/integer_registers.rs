@@ -5535,3 +5535,104 @@ Neg\footnotemark\footnotetext{NegOne} \setcounter{footnote}{0}\footnotetext{Zero
         }
     }
 }
+
+#[test]
+fn title_and_caption_texttt_backticks_paths_and_accents_compile_in_pdf() {
+    let doc = r#"
+\documentclass{article}
+\title{Path \texttt{C:\textbackslash{}tmp} and C:\textbackslash{}bin -- Caf\'e, h\^otel, na\"{\i}ve, fa\c{c}ade}
+\begin{document}
+\maketitle
+\begin{figure}\caption{Run \texttt{a`b} now; Caf\'e, \'{e}t\'{e}, h\^otel, na\"{\i}ve, fa\c{c}ade}\end{figure}
+\end{document}
+"#;
+    let pure = expand_latex(doc);
+    assert!(!pure.contains("tylax"), "{pure}");
+
+    for (tag, use_nopre) in [("def", false), ("nopre", true)] {
+        let converted = if use_nopre {
+            latex_document_to_typst_with_options(
+                doc,
+                &L2TOptions {
+                    preamble: PreambleMode::None,
+                    ..L2TOptions::default()
+                },
+            )
+        } else {
+            latex_document_to_typst(doc)
+        };
+        assert!(!converted.contains("\\tylax"), "{converted}");
+        assert!(
+            converted
+                .contains("title: \"Path C:\\\\tmp and C:\\\\bin -- Café, hôtel, naïve, façade\","),
+            "unexpected PDF metadata title ({tag}):\n{converted}"
+        );
+        if let Some(pdf_text) =
+            compile_typst_to_text(&format!("tylax_caption_accents_paths_{tag}"), &converted)
+        {
+            let normalized = pdf_text.split_whitespace().collect::<Vec<_>>().join(" ");
+            for expected in [
+                "Path C:\\tmp and C:\\bin",
+                "Café, hôtel, naïve, façade",
+                "Run a`b now; Café, été, hôtel, naïve, façade",
+            ] {
+                assert!(
+                    normalized.contains(expected),
+                    "missing `{expected}` in title/caption PDF ({tag}):\n{pdf_text}\n--- typst ---\n{converted}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn metadata_preserves_literal_backslashes_before_at_and_slash_in_pdf() {
+    let doc = r#"
+\documentclass{article}
+\title{Path \texttt{C:\textbackslash{}@user\textbackslash{}tmp} and C:\textbackslash{}/slash}
+\author{Jane Doe, jane@example.com, \texttt{D:\textbackslash{}@dir\textbackslash{}/sub}}
+\begin{document}
+\maketitle
+Body.
+\end{document}
+"#;
+    let pure = expand_latex(doc);
+    assert!(!pure.contains("tylax"), "{pure}");
+
+    for (tag, use_nopre) in [("def", false), ("nopre", true)] {
+        let converted = if use_nopre {
+            latex_document_to_typst_with_options(
+                doc,
+                &L2TOptions {
+                    preamble: PreambleMode::None,
+                    ..L2TOptions::default()
+                },
+            )
+        } else {
+            latex_document_to_typst(doc)
+        };
+        assert!(!converted.contains("\\tylax"), "{converted}");
+        assert!(
+            converted.contains("title: \"Path C:\\\\@user\\\\tmp and C:\\\\/slash\","),
+            "unexpected PDF metadata title ({tag}):\n{converted}"
+        );
+        assert!(
+            converted.contains("author: \"Jane Doe, jane@example.com, D:\\\\@dir\\\\/sub\","),
+            "unexpected PDF metadata author ({tag}):\n{converted}"
+        );
+        if let Some(pdf_text) =
+            compile_typst_to_text(&format!("tylax_metadata_at_slash_{tag}"), &converted)
+        {
+            let normalized = pdf_text.split_whitespace().collect::<Vec<_>>().join(" ");
+            for expected in [
+                "Path C:\\@user\\tmp and C:\\/slash",
+                "Jane Doe, jane@example.com, D:\\@dir\\/sub",
+            ] {
+                assert!(
+                    normalized.contains(expected),
+                    "missing `{expected}` in metadata at/slash PDF ({tag}):\n{pdf_text}\n--- typst ---\n{converted}"
+                );
+            }
+        }
+    }
+}
