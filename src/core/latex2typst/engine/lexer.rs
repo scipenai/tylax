@@ -265,8 +265,12 @@ pub(crate) fn tokenize_marked(input: &str) -> TokenList {
 
 /// Convert a token list back to a string (detokenize)
 pub fn detokenize(tokens: &TokenList) -> String {
+    detokenize_slice(tokens.as_slice())
+}
+
+/// Convert a token slice back to a string (detokenize without allocating a `TokenList`)
+pub(crate) fn detokenize_slice(slice: &[TexToken]) -> String {
     let mut result = String::new();
-    let slice = tokens.as_slice();
 
     for (i, token) in slice.iter().enumerate() {
         match token {

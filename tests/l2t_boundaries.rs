@@ -303,7 +303,7 @@ fn text_quotes_and_at_signs_respect_boundaries() {
         r"\end{document}",
     ));
     assert!(literal_doc.contains("``a'' @b"), "{literal_doc}");
-    assert!(literal_doc.contains("``a' @b`"), "{literal_doc}");
+    assert!(literal_doc.contains("#raw(\"`a' @b\");"), "{literal_doc}");
     assert!(
         literal_doc.contains("#link(\"https://example.com/@user\")"),
         "{literal_doc}"
@@ -744,4 +744,33 @@ fn formatted_urls_do_not_absorb_closing_strong_or_emph_delimiters() {
     assert!(!doc.contains("_https://example.org"), "{doc}");
     assert!(!doc.contains("https://example.org/path*"), "{doc}");
     assert!(!doc.contains("https://example.org/path_"), "{doc}");
+}
+
+#[test]
+fn title_and_caption_handle_texttt_backticks_paths_and_accents() {
+    let doc = latex_document_to_typst(concat!(
+        r#"\title{Path \texttt{C:\textbackslash{}tmp} and C:\textbackslash{}bin -- Caf\'e, h\^otel, na\"{\i}ve, fa\c{c}ade}"#,
+        "\n",
+        r#"\begin{document}\maketitle"#,
+        "\n",
+        r#"\begin{figure}\caption{Run \texttt{a`b} now; \texttt{my\_script.py}; Caf\'e, \'{e}t\'{e}, ma\^{\i}tre, fa\c{c}ade, \'{ete}}\end{figure}"#,
+        "\n",
+        r#"\end{document}"#,
+    ));
+    assert!(
+        doc.contains("title: \"Path C:\\\\tmp and C:\\\\bin -- Café, hôtel, naïve, façade\","),
+        "unexpected PDF metadata title:\n{doc}"
+    );
+    assert!(doc.contains(r"`C:\tmp`"), "{doc}");
+    assert!(doc.contains(r"C:\\bin"), "{doc}");
+    assert!(
+        doc.contains("Café, hôtel, naïve, façade"),
+        "missing accents in title block:\n{doc}"
+    );
+    assert!(
+        doc.contains(
+            "caption: [Run #raw(\"a`b\"); now; `my_script.py`; Café, été, maître, façade, éte]"
+        ),
+        "unexpected caption conversion:\n{doc}"
+    );
 }

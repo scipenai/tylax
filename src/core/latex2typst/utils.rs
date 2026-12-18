@@ -4,6 +4,7 @@
 
 use mitex_parser::syntax::{CmdItem, SyntaxElement, SyntaxKind, SyntaxNode};
 use rowan::ast::AstNode;
+use std::fmt::Write;
 
 // =============================================================================
 // Text Processing Utilities
@@ -310,7 +311,7 @@ pub fn extract_curly_inner_content(node: &SyntaxNode) -> String {
     content
 }
 
-fn unescape_texttt_command(cmd_text: &str) -> Option<(&'static str, bool)> {
+pub(crate) fn unescape_texttt_command(cmd_text: &str) -> Option<(&'static str, bool)> {
     match cmd_text {
         r"\{" => Some(("{", false)),
         r"\}" => Some(("}", false)),
@@ -329,7 +330,28 @@ fn unescape_texttt_command(cmd_text: &str) -> Option<(&'static str, bool)> {
     }
 }
 
-fn extract_texttt_into(node: &SyntaxNode, content: &mut String, skip_spaces: &mut bool) {
+pub(crate) fn lookup_tylaxop_cmd<'a>(
+    node: &SyntaxNode,
+    ops: &'a super::engine::ops::ConverterOpTable,
+) -> Option<&'a super::engine::ops::ConverterOp> {
+    let cmd = CmdItem::cast(node.clone())?;
+    if cmd.name_tok().is_none_or(|t| t.text() != "\\tylaxop") {
+        return None;
+    }
+    let arg = cmd
+        .syntax()
+        .children()
+        .find(super::context::is_required_clause)
+        .map(|c| extract_arg_content(&c))?;
+    ops.lookup_raw(&arg)
+}
+
+fn extract_texttt_into(
+    node: &SyntaxNode,
+    ops: &super::engine::ops::ConverterOpTable,
+    content: &mut String,
+    skip_spaces: &mut bool,
+) {
     for child in node.children_with_tokens() {
         match child {
             SyntaxElement::Token(t) => match t.kind() {
@@ -361,6 +383,10 @@ fn extract_texttt_into(node: &SyntaxNode, content: &mut String, skip_spaces: &mu
             },
             SyntaxElement::Node(n) => {
                 if n.kind() == SyntaxKind::ItemCmd {
+                    if lookup_tylaxop_cmd(&n, ops).is_some() {
+                        *skip_spaces = false;
+                        continue;
+                    }
                     if let Some(cmd_name) = CmdItem::cast(n.clone())
                         .and_then(|c| c.name_tok())
                         .map(|t| t.text().to_string())
@@ -373,7 +399,7 @@ fn extract_texttt_into(node: &SyntaxNode, content: &mut String, skip_spaces: &mu
                                 if arg.kind() != SyntaxKind::ClauseCommandName {
                                     has_args = true;
                                     arg_skip = false;
-                                    extract_texttt_into(&arg, content, &mut arg_skip);
+                                    extract_texttt_into(&arg, ops, content, &mut arg_skip);
                                 }
                             }
                             *skip_spaces = if has_args { arg_skip } else { drops_space };
@@ -384,7 +410,7 @@ fn extract_texttt_into(node: &SyntaxNode, content: &mut String, skip_spaces: &mu
                 if n.kind() == SyntaxKind::ItemCurly {
                     *skip_spaces = false;
                 }
-                extract_texttt_into(&n, content, skip_spaces);
+                extract_texttt_into(&n, ops, content, skip_spaces);
             }
         }
     }
@@ -392,11 +418,73 @@ fn extract_texttt_into(node: &SyntaxNode, content: &mut String, skip_spaces: &mu
 
 /// Extract content for `\texttt{...}`: strip TeX grouping braces while keeping
 /// literal brackets `[...]` and resolving LaTeX escapes (`\{`, `\_`, `\textbackslash`, etc.).
-pub(crate) fn extract_texttt_content(node: &SyntaxNode) -> String {
+pub(crate) fn extract_texttt_content(
+    node: &SyntaxNode,
+    ops: &super::engine::ops::ConverterOpTable,
+) -> String {
     let mut content = String::new();
     let mut skip_spaces = false;
-    extract_texttt_into(node, &mut content, &mut skip_spaces);
+    extract_texttt_into(node, ops, &mut content, &mut skip_spaces);
     content
+}
+
+pub(crate) fn texttt_clause_needs_ordered_conversion(
+    node: &SyntaxNode,
+    ops: &super::engine::ops::ConverterOpTable,
+) -> bool {
+    node.descendants().any(|n| {
+        n.kind() == SyntaxKind::ItemCmd
+            && (lookup_tylaxop_cmd(&n, ops).is_some()
+                || CmdItem::cast(n).is_some_and(|c| {
+                    let has_cmd = c.name_tok().is_some_and(|t| {
+                        let name = t.text();
+                        matches!(name, "\\footnote" | "\\footnotetext" | "\\footnotemark")
+                            || (matches!(
+                                name,
+                                "\\texttt"
+                                    | "\\tt"
+                                    | "\\textbf"
+                                    | "\\bf"
+                                    | "\\textit"
+                                    | "\\it"
+                                    | "\\emph"
+                                    | "\\underline"
+                                    | "\\textrm"
+                                    | "\\text"
+                                    | "\\textsf"
+                                    | "\\mbox"
+                                    | "\\hbox"
+                            ) && c
+                                .syntax()
+                                .children()
+                                .any(|ch| super::context::is_required_clause(&ch)))
+                    });
+                    has_cmd
+                }))
+    })
+}
+
+pub(crate) fn escape_typst_raw_string_lit(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub(crate) fn emit_typst_raw_inline(text: &str, output: &mut String) {
+    if text.contains('`') {
+        let escaped = escape_typst_raw_string_lit(text);
+        let _ = write!(output, "#raw({escaped});");
+    } else {
+        let _ = write!(output, "`{text}`");
+    }
 }
 
 /// Whether `s` ends with an odd number of consecutive `\` characters (a Typst line break).
@@ -557,9 +645,377 @@ pub fn brackets_balanced(content: &str, separators: &[char]) -> bool {
 // Caption Text Conversion
 // =============================================================================
 
+fn skip_caption_spaces(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+        chars.next();
+    }
+}
+
+fn read_balanced_group(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    open: char,
+    close: char,
+) -> Option<String> {
+    if chars.peek() != Some(&open) {
+        return None;
+    }
+    chars.next();
+    let mut content = String::new();
+    let mut depth = 1usize;
+    let mut brace_depth = 0usize;
+    let mut escaped = false;
+    for c in chars.by_ref() {
+        if escaped {
+            escaped = false;
+            content.push(c);
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            content.push(c);
+            continue;
+        }
+        if open == '[' {
+            if c == '{' {
+                brace_depth += 1;
+            } else if c == '}' && brace_depth > 0 {
+                brace_depth -= 1;
+            } else if brace_depth == 0 {
+                if c == open {
+                    depth += 1;
+                } else if c == close {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+        } else if c == open {
+            depth += 1;
+        } else if c == close {
+            depth -= 1;
+            if depth == 0 {
+                break;
+            }
+        }
+        content.push(c);
+    }
+    Some(content)
+}
+
+fn consume_metadata_footnote_args(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> Option<(Option<String>, String)> {
+    let mut look = chars.clone();
+    skip_caption_spaces(&mut look);
+    let opt = read_balanced_group(&mut look, '[', ']');
+    skip_caption_spaces(&mut look);
+    let body = read_balanced_group(&mut look, '{', '}')?;
+    *chars = look;
+    Some((opt, body))
+}
+
+fn consume_control_word_terminator(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    let mut look = chars.clone();
+    if look.next() == Some('{') && look.next() == Some('}') {
+        *chars = look;
+        return;
+    }
+    while let Some(&c) = chars.peek() {
+        if c == ' ' || c == '\t' {
+            chars.next();
+        } else {
+            break;
+        }
+    }
+}
+
+fn read_caption_command_name(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    let mut cmd = String::new();
+    while let Some(&next) = chars.peek() {
+        if next.is_ascii_alphabetic() {
+            cmd.push(chars.next().unwrap());
+        } else {
+            break;
+        }
+    }
+    if cmd.is_empty() {
+        if let Some(&sym) = chars.peek() {
+            if matches!(
+                sym,
+                '&' | '%'
+                    | '_'
+                    | '#'
+                    | '$'
+                    | '{'
+                    | '}'
+                    | '\\'
+                    | ' '
+                    | ','
+                    | ';'
+                    | ':'
+                    | '!'
+                    | '`'
+                    | '\''
+                    | '^'
+                    | '"'
+                    | '~'
+            ) {
+                cmd.push(chars.next().unwrap());
+            }
+        }
+    }
+    cmd
+}
+
+/// Apply a text accent to the leading character while preserving any suffix.
+pub(crate) fn apply_text_accent(content: &str, accent: char) -> String {
+    let mut chars = content.chars();
+    let Some(c) = chars.next() else {
+        return String::new();
+    };
+    let rest = chars.as_str();
+    let composed = match accent {
+        '`' => match c {
+            'a' => Some('à'),
+            'e' => Some('è'),
+            'i' => Some('ì'),
+            'o' => Some('ò'),
+            'u' => Some('ù'),
+            'A' => Some('À'),
+            'E' => Some('È'),
+            'I' => Some('Ì'),
+            'O' => Some('Ò'),
+            'U' => Some('Ù'),
+            _ => None,
+        },
+        '\'' => match c {
+            'a' => Some('á'),
+            'e' => Some('é'),
+            'i' => Some('í'),
+            'o' => Some('ó'),
+            'u' => Some('ú'),
+            'y' => Some('ý'),
+            'A' => Some('Á'),
+            'E' => Some('É'),
+            'I' => Some('Í'),
+            'O' => Some('Ó'),
+            'U' => Some('Ú'),
+            'Y' => Some('Ý'),
+            _ => None,
+        },
+        '^' => match c {
+            'a' => Some('â'),
+            'e' => Some('ê'),
+            'i' => Some('î'),
+            'o' => Some('ô'),
+            'u' => Some('û'),
+            'A' => Some('Â'),
+            'E' => Some('Ê'),
+            'I' => Some('Î'),
+            'O' => Some('Ô'),
+            'U' => Some('Û'),
+            _ => None,
+        },
+        '~' => match c {
+            'a' => Some('ã'),
+            'n' => Some('ñ'),
+            'o' => Some('õ'),
+            'A' => Some('Ã'),
+            'N' => Some('Ñ'),
+            'O' => Some('Õ'),
+            _ => None,
+        },
+        '"' => match c {
+            'a' => Some('ä'),
+            'e' => Some('ë'),
+            'i' => Some('ï'),
+            'o' => Some('ö'),
+            'u' => Some('ü'),
+            'y' => Some('ÿ'),
+            'A' => Some('Ä'),
+            'E' => Some('Ë'),
+            'I' => Some('Ï'),
+            'O' => Some('Ö'),
+            'U' => Some('Ü'),
+            _ => None,
+        },
+        _ => None,
+    };
+    match composed {
+        Some(ch) => {
+            let mut out = String::with_capacity(ch.len_utf8() + rest.len());
+            out.push(ch);
+            out.push_str(rest);
+            out
+        }
+        None => content.to_string(),
+    }
+}
+
+/// Apply cedilla to the leading character while preserving any suffix.
+pub(crate) fn apply_cedilla(content: &str) -> String {
+    let mut chars = content.chars();
+    let Some(c) = chars.next() else {
+        return String::new();
+    };
+    let rest = chars.as_str();
+    let composed = match c {
+        'c' => Some('ç'),
+        'C' => Some('Ç'),
+        _ => None,
+    };
+    match composed {
+        Some(ch) => {
+            let mut out = String::with_capacity(ch.len_utf8() + rest.len());
+            out.push(ch);
+            out.push_str(rest);
+            out
+        }
+        None => content.to_string(),
+    }
+}
+
+fn apply_caption_accent(
+    cmd: &str,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    typst_markup: bool,
+) -> Option<String> {
+    let accent = match cmd {
+        "`" => Some('`'),
+        "'" => Some('\''),
+        "^" => Some('^'),
+        "\"" => Some('"'),
+        "~" => Some('~'),
+        "c" => None,
+        _ => return None,
+    };
+    skip_caption_spaces(chars);
+    let raw = match chars.peek().copied() {
+        Some('{') => match read_balanced_group(chars, '{', '}') {
+            Some(g) => g,
+            None => return Some(String::new()),
+        },
+        Some('\\') => {
+            chars.next();
+            let inner_cmd = read_caption_command_name(chars);
+            if !inner_cmd.is_empty() && inner_cmd.chars().all(|c| c.is_ascii_alphabetic()) {
+                consume_control_word_terminator(chars);
+            }
+            format!("\\{inner_cmd}")
+        }
+        Some(_) => chars.next().map(|c| c.to_string()).unwrap_or_default(),
+        None => String::new(),
+    };
+    let base = match raw.trim() {
+        "\\i" => "i".to_string(),
+        "\\j" => "j".to_string(),
+        _ => raw,
+    };
+    if base.is_empty() {
+        return Some(match cmd {
+            "^" => "^".to_string(),
+            "~" => {
+                if typst_markup {
+                    "\\~".to_string()
+                } else {
+                    "~".to_string()
+                }
+            }
+            _ => String::new(),
+        });
+    }
+    Some(match accent {
+        Some(ch) => apply_text_accent(&base, ch),
+        None => apply_cedilla(&base),
+    })
+}
+
+fn plain_metadata_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            let cmd = read_caption_command_name(&mut chars);
+            if matches!(cmd.as_str(), "footnote" | "thanks")
+                && consume_metadata_footnote_args(&mut chars).is_some()
+            {
+                continue;
+            }
+            if let Some(accented) = apply_caption_accent(&cmd, &mut chars, false) {
+                out.push_str(&accented);
+                continue;
+            }
+            if cmd == "texttt" {
+                skip_caption_spaces(&mut chars);
+                if let Some(arg) = read_balanced_group(&mut chars, '{', '}') {
+                    out.push_str(&unescape_texttt(&arg));
+                }
+                continue;
+            }
+            if matches!(
+                cmd.as_str(),
+                "textbf"
+                    | "bf"
+                    | "textit"
+                    | "it"
+                    | "emph"
+                    | "textsc"
+                    | "underline"
+                    | "textrm"
+                    | "text"
+                    | "textsf"
+                    | "mbox"
+                    | "hbox"
+            ) || crate::data::symbols::is_caption_text_command(&cmd)
+            {
+                skip_caption_spaces(&mut chars);
+                if let Some(arg) = read_balanced_group(&mut chars, '{', '}') {
+                    out.push_str(&plain_metadata_text(&arg));
+                }
+                continue;
+            }
+            match cmd.as_str() {
+                "&" | "%" | "_" | "#" | "$" | "{" | "}" => out.push_str(&cmd),
+                "textbackslash" => {
+                    consume_control_word_terminator(&mut chars);
+                    out.push('\\');
+                }
+                "textasciitilde" => {
+                    consume_control_word_terminator(&mut chars);
+                    out.push('~');
+                }
+                "textasciicircum" => {
+                    consume_control_word_terminator(&mut chars);
+                    out.push('^');
+                }
+                "\\" | " " | "," | ";" | ":" => out.push(' '),
+                "LaTeX" | "TeX" | "XeTeX" | "LuaTeX" | "pdfTeX" | "BibTeX" => out.push_str(&cmd),
+                _ => {}
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Convert caption/title/author text that may contain inline math and formatting commands
 /// Handles LaTeX math mode ($...$) and text formatting commands
 pub fn convert_caption_text(text: &str) -> String {
+    convert_caption_text_impl(text, None)
+}
+
+/// Convert `\title` / `\author` / `\date` text, rendering `\footnote` and
+/// `\thanks` as symbol-numbered footnotes (`*`, `†`, `‡`, ...) while returning
+/// a matching plain-text string for `#set document(...)`.
+pub(crate) fn convert_metadata_text(text: &str, fnsym_counter: &mut usize) -> (String, String) {
+    let rendered = convert_caption_text_impl(text, Some(fnsym_counter));
+    let plain = plain_metadata_text(text);
+    (rendered, plain)
+}
+
+fn convert_caption_text_impl(text: &str, mut fnsym_counter: Option<&mut usize>) -> String {
     let mut result = String::new();
     let mut chars = text.chars().peekable();
 
@@ -581,13 +1037,46 @@ pub fn convert_caption_text(text: &str) -> String {
             result.push('$');
         } else if ch == '\\' {
             // Handle backslash commands in text mode
-            let mut cmd = String::new();
-            while let Some(&next) = chars.peek() {
-                if next.is_ascii_alphabetic() {
-                    cmd.push(chars.next().unwrap());
-                } else {
-                    break;
+            let cmd = read_caption_command_name(&mut chars);
+
+            if matches!(cmd.as_str(), "footnote" | "thanks") {
+                if let Some(counter) = fnsym_counter.as_deref_mut() {
+                    if let Some((opt, body)) = consume_metadata_footnote_args(&mut chars) {
+                        let conv_body = convert_caption_text(&body);
+                        let safe_body =
+                            super::context::escape_unmatched_content_brackets(conv_body.trim());
+                        if let Some(opt_str) = opt {
+                            let conv_opt = convert_caption_text(&opt_str);
+                            let trimmed_opt = conv_opt.trim();
+                            if trimmed_opt.is_empty() {
+                                let _ = write!(
+                                    result,
+                                    "#footnote(numbering: (..) => \"\")[#counter(footnote).update(n => calc.max(0, n - 1));{safe_body}]"
+                                );
+                            } else {
+                                let safe_opt =
+                                    super::context::escape_unmatched_content_brackets(trimmed_opt);
+                                let _ = write!(
+                                    result,
+                                    "#footnote(numbering: (..) => [{safe_opt}])[#counter(footnote).update(n => calc.max(0, n - 1));{safe_body}]"
+                                );
+                            }
+                        } else {
+                            *counter += 1;
+                            let k = *counter;
+                            let _ = write!(
+                                result,
+                                "#footnote(numbering: (..) => numbering(\"*\", {k}))[#counter(footnote).update(n => calc.max(0, n - 1));{safe_body}]"
+                            );
+                        }
+                        continue;
+                    }
                 }
+            }
+
+            if let Some(accented) = apply_caption_accent(&cmd, &mut chars, true) {
+                result.push_str(&accented);
+                continue;
             }
 
             // Check if this command takes a braced argument
@@ -595,33 +1084,8 @@ pub fn convert_caption_text(text: &str) -> String {
 
             // Extract argument content if present
             let arg_content = if has_arg {
-                // Skip whitespace
-                while let Some(&' ') = chars.peek() {
-                    chars.next();
-                }
-                // Check for opening brace
-                if chars.peek() == Some(&'{') {
-                    chars.next(); // consume '{'
-                    let mut content = String::new();
-                    let mut brace_depth = 1;
-                    for c in chars.by_ref() {
-                        if c == '{' {
-                            brace_depth += 1;
-                            content.push(c);
-                        } else if c == '}' {
-                            brace_depth -= 1;
-                            if brace_depth == 0 {
-                                break;
-                            }
-                            content.push(c);
-                        } else {
-                            content.push(c);
-                        }
-                    }
-                    Some(content)
-                } else {
-                    None
-                }
+                skip_caption_spaces(&mut chars);
+                read_balanced_group(&mut chars, '{', '}')
             } else {
                 None
             };
@@ -631,48 +1095,61 @@ pub fn convert_caption_text(text: &str) -> String {
                 "textbf" | "bf" => {
                     let inner = arg_content
                         .as_deref()
-                        .map(convert_caption_text)
+                        .map(|s| convert_caption_text_impl(s, fnsym_counter.as_deref_mut()))
                         .unwrap_or_default();
                     super::context::emit_typst_strong(&inner, &mut result);
                 }
                 "textit" | "it" | "emph" => {
                     let inner = arg_content
                         .as_deref()
-                        .map(convert_caption_text)
+                        .map(|s| convert_caption_text_impl(s, fnsym_counter.as_deref_mut()))
                         .unwrap_or_default();
                     super::context::emit_typst_emph(&inner, &mut result);
                 }
                 "texttt" => {
-                    result.push('`');
                     if let Some(content) = arg_content {
-                        result.push_str(&unescape_texttt(&content)); // Don't recurse for monospace
+                        let unescaped = unescape_texttt(&content); // Don't recurse for monospace
+                        emit_typst_raw_inline(&unescaped, &mut result);
+                    } else {
+                        result.push_str("``");
                     }
-                    result.push('`');
                 }
                 "textsc" => {
                     result.push_str("#smallcaps[");
                     if let Some(content) = arg_content {
-                        result.push_str(&convert_caption_text(&content));
+                        result.push_str(&convert_caption_text_impl(
+                            &content,
+                            fnsym_counter.as_deref_mut(),
+                        ));
                     }
                     result.push(']');
                 }
                 "underline" => {
                     result.push_str("#underline[");
                     if let Some(content) = arg_content {
-                        result.push_str(&convert_caption_text(&content));
+                        result.push_str(&convert_caption_text_impl(
+                            &content,
+                            fnsym_counter.as_deref_mut(),
+                        ));
                     }
                     result.push(']');
                 }
                 "textrm" | "text" | "mbox" | "hbox" => {
                     // Just include the content
                     if let Some(content) = arg_content {
-                        result.push_str(&convert_caption_text(&content));
+                        result.push_str(&convert_caption_text_impl(
+                            &content,
+                            fnsym_counter.as_deref_mut(),
+                        ));
                     }
                 }
                 "textsf" => {
                     result.push_str("#text(font: \"sans-serif\")[");
                     if let Some(content) = arg_content {
-                        result.push_str(&convert_caption_text(&content));
+                        result.push_str(&convert_caption_text_impl(
+                            &content,
+                            fnsym_counter.as_deref_mut(),
+                        ));
                     }
                     result.push(']');
                 }
@@ -695,16 +1172,31 @@ pub fn convert_caption_text(text: &str) -> String {
                 "$" => result.push_str("\\$"), // $ needs escaping in Typst
                 "{" => result.push('{'),
                 "}" => result.push('}'),
+                "textbackslash" => {
+                    consume_control_word_terminator(&mut chars);
+                    result.push_str("\\\\");
+                }
+                "textasciitilde" => {
+                    consume_control_word_terminator(&mut chars);
+                    result.push_str("\\~");
+                }
+                "textasciicircum" => {
+                    consume_control_word_terminator(&mut chars);
+                    result.push('^');
+                }
                 "\\" => result.push_str("\\ "), // line break
-                "" => {
-                    // Just a backslash followed by non-alpha (like \\ or \&)
-                    // Already consumed, do nothing
+                " " | "," | ";" | ":" => result.push(' '),
+                "" | "!" => {
+                    // Already consumed or negative thin space, do nothing
                 }
                 _ => {
                     // For unknown commands, skip the backslash (don't output raw LaTeX)
                     // If there's an argument, output its content
                     if let Some(content) = arg_content {
-                        result.push_str(&convert_caption_text(&content));
+                        result.push_str(&convert_caption_text_impl(
+                            &content,
+                            fnsym_counter.as_deref_mut(),
+                        ));
                     }
                     // Otherwise, just skip the unknown command
                 }

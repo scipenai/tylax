@@ -700,12 +700,10 @@ pub fn reference_to_typst_without_supplement(reference: &Reference) -> String {
 pub fn reference_to_typst(reference: &Reference) -> String {
     match reference.ref_type {
         ReferenceType::Page => {
-            let target = if is_simple_key(&reference.target) {
-                format!("@{}", reference.target)
-            } else {
-                format!("#ref({})", typst_label(&reference.target))
-            };
-            format!("#locate(loc => {{{}.page()}})", target)
+            let lbl = typst_label(&reference.target);
+            format!(
+                "#context {{ let m = query({lbl}); if m.len() > 0 {{ let loc = m.first().location(); let same = query(<_tylax_pm>).filter(e => e.location().page() == loc.page()); let loc = if same.len() > 0 {{ same.last().location() }} else {{ loc }}; let p = counter(page).at(loc).first() + state(\"_tylax_poff\", 0).at(loc); let pfmt = state(\"_tylax_pfmt\", none).at(loc); let pfmt = if pfmt != none {{ pfmt }} else {{ loc.page-numbering() }}; if pfmt == none or pfmt == \"1\" {{ if p < 0 {{ \"-\" + str(-p) }} else {{ str(p) }} }} else if type(pfmt) == function {{ pfmt(p) }} else if p > 0 {{ numbering(pfmt, p) }} }} else {{ \"??\" }} }}"
+            )
         }
         _ => {
             if is_simple_key(&reference.target) {
@@ -1009,7 +1007,7 @@ mod tests {
         };
         assert_eq!(
             reference_to_typst(&page),
-            "#locate(loc => {@fig-one.page()})"
+            "#context { let m = query(<fig-one>); if m.len() > 0 { let loc = m.first().location(); let same = query(<_tylax_pm>).filter(e => e.location().page() == loc.page()); let loc = if same.len() > 0 { same.last().location() } else { loc }; let p = counter(page).at(loc).first() + state(\"_tylax_poff\", 0).at(loc); let pfmt = state(\"_tylax_pfmt\", none).at(loc); let pfmt = if pfmt != none { pfmt } else { loc.page-numbering() }; if pfmt == none or pfmt == \"1\" { if p < 0 { \"-\" + str(-p) } else { str(p) } } else if type(pfmt) == function { pfmt(p) } else if p > 0 { numbering(pfmt, p) } } else { \"??\" } }"
         );
     }
 
