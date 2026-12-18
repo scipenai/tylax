@@ -211,6 +211,43 @@ fn text_quotes_and_at_signs_stay_text() {
 }
 
 #[test]
+fn at_signs_in_title_caption_and_link_text_stay_text() {
+    let out = latex_document_to_typst(concat!(
+        r"\title{P}\author{Jane Doe \\ jane@example.com}",
+        r"\begin{document}\maketitle ",
+        r"\begin{figure}\caption{Contact me@x.org and https://www.youtube.com/@creator // note}\end{figure}",
+        r"\href{mailto:a@b.com}{a@b.com} ",
+        r"\href{https://e.com}{the `site'} ",
+        r"\href{https://www.youtube.com/@creator}{https://www.youtube.com/@creator} ",
+        r"\href{https://e.com}{[0, 1)}",
+        r"\end{document}",
+    ));
+    assert!(out.contains("jane\\@example.com]"), "{out}");
+    // `#set document` takes a string, where `\@` is not a valid escape.
+    assert!(out.contains("jane@example.com\","), "{out}");
+    assert!(
+        out.contains("Contact me\\@x.org and https://www.youtube.com/@creator /\\/ note"),
+        "{out}"
+    );
+    assert!(
+        out.contains("#link(\"mailto:a@b.com\")[a\\@b.com]"),
+        "{out}"
+    );
+    assert!(
+        out.contains("#link(\"https://e.com\")[the \u{2018}site']"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "#link(\"https://www.youtube.com/@creator\")[https://www.youtube.com/@creator]"
+        ),
+        "{out}"
+    );
+    assert!(out.contains(r"#link("), "{out}");
+    assert!(out.contains(r"[\[0, 1)]"), "{out}");
+}
+
+#[test]
 fn text_quotes_and_at_signs_respect_boundaries() {
     let out = latex_document_to_typst(concat!(
         r"\begin{document}",
@@ -276,6 +313,49 @@ fn text_quotes_and_at_signs_respect_boundaries() {
     assert!(!literal_doc.contains("stray"), "{literal_doc}");
     assert!(!literal_doc.contains("preamble"), "{literal_doc}");
     assert!(!literal_doc.contains("\\@"), "{literal_doc}");
+}
+
+#[test]
+fn text_accents_keep_their_letter() {
+    let out = latex_document_to_typst(
+        "\\begin{document}Caf\\'e, \\'{e}t\\'{e}, \\`a la, h\\^otel, Schr\\\"odinger, fa\\c{c}ade, \\'{ete}.\\end{document}",
+    );
+    assert!(
+        out.contains("Café, été, à la, hôtel, Schrödinger, façade, éte."),
+        "{out}"
+    );
+    // Math accents are separate commands and stay accent calls.
+    assert!(latex_to_typst("\\hat{x} + \\acute{e}").contains("hat(x)"));
+}
+
+#[test]
+fn text_accents_on_dotless_letters_and_commands() {
+    let out =
+        latex_document_to_typst("\\begin{document}ma\\^{\\i}tre, na\\\"{\\i}ve.\\end{document}");
+    assert!(out.contains("maître, naïve."), "{out}");
+}
+
+#[test]
+fn texttt_resolves_latex_escapes() {
+    let out = latex_document_to_typst(concat!(
+        r"\begin{document}",
+        r"Run \texttt{my\_script.py} at \texttt{50\%} from \texttt{C:\textbackslash{}tmp\textbackslash{}\_x} and \texttt{\^{}a} and \texttt{\^b}.",
+        r"\begin{figure}\caption{\texttt{my\_script.py} \texttt{C:\textbackslash{}tmp}}\end{figure}",
+        r"\end{document}",
+    ));
+    assert!(
+        out.contains("Run `my_script.py` at `50%` from `C:\\tmp\\_x` and `^a` and `^b`."),
+        "{out}"
+    );
+    assert!(out.contains("caption: [`my_script.py` `C:\\tmp`]"), "{out}");
+}
+
+#[test]
+fn texttt_drops_space_after_command_words() {
+    let out = latex_document_to_typst(
+        "\\begin{document}\\texttt{\\textbackslash n} and \\texttt{\\textbackslash{} n} and \\texttt{\\~{}/.bashrc}.\\end{document}",
+    );
+    assert!(out.contains("`\\n` and `\\ n` and `~/.bashrc`."), "{out}");
 }
 
 #[test]

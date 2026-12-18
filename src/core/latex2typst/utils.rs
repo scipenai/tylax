@@ -9,6 +9,44 @@ use rowan::ast::AstNode;
 // Text Processing Utilities
 // =============================================================================
 
+/// Raw text shows every character, so LaTeX escapes in a `\texttt` argument
+/// are resolved before it goes between backticks.
+pub fn unescape_texttt(text: &str) -> String {
+    const WORDS: [(&str, char); 3] = [
+        ("textbackslash", '\\'),
+        ("textasciitilde", '~'),
+        ("textasciicircum", '^'),
+    ];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find('\\') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        if let Some((word, c)) = WORDS.iter().find(|(word, _)| {
+            after.starts_with(word)
+                && !after[word.len()..].starts_with(|ch: char| ch.is_ascii_alphabetic())
+        }) {
+            out.push(*c);
+            // TeX drops following whitespace after a control word unless terminated by `{}`.
+            let tail = &after[word.len()..];
+            rest = tail
+                .strip_prefix("{}")
+                .unwrap_or_else(|| tail.trim_start_matches([' ', '\t']));
+        } else if let Some(c) = after.chars().next().filter(|c| "_%&#${} ".contains(*c)) {
+            out.push(c);
+            rest = &after[1..];
+        } else if let Some(c @ ('~' | '^')) = after.chars().next() {
+            out.push(c);
+            rest = after[1..].strip_prefix("{}").unwrap_or(&after[1..]);
+        } else {
+            out.push('\\');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Sanitize a label name for Typst compatibility
 /// Converts colons to hyphens since Typst labels work better with hyphens
 pub fn sanitize_label(label: &str) -> String {
@@ -272,39 +310,54 @@ pub fn extract_curly_inner_content(node: &SyntaxNode) -> String {
     content
 }
 
-fn unescape_texttt_command(cmd_text: &str) -> Option<&'static str> {
+fn unescape_texttt_command(cmd_text: &str) -> Option<(&'static str, bool)> {
     match cmd_text {
-        r"\{" => Some("{"),
-        r"\}" => Some("}"),
-        r"\_" => Some("_"),
-        r"\%" => Some("%"),
-        r"\#" => Some("#"),
-        r"\$" => Some("$"),
-        r"\&" => Some("&"),
-        r"\ " => Some(" "),
-        r"\textbackslash" => Some(r"\"),
-        r"\textasciitilde" => Some("~"),
-        r"\textasciicircum" => Some("^"),
+        r"\{" => Some(("{", false)),
+        r"\}" => Some(("}", false)),
+        r"\_" => Some(("_", false)),
+        r"\%" => Some(("%", false)),
+        r"\#" => Some(("#", false)),
+        r"\$" => Some(("$", false)),
+        r"\&" => Some(("&", false)),
+        r"\ " => Some((" ", false)),
+        r"\~" => Some(("~", false)),
+        r"\^" => Some(("^", false)),
+        r"\textbackslash" => Some((r"\", true)),
+        r"\textasciitilde" => Some(("~", true)),
+        r"\textasciicircum" => Some(("^", true)),
         _ => None,
     }
 }
 
-/// Extract content for `\texttt{...}`: strip TeX grouping braces while keeping
-/// literal brackets `[...]` and unescaping `\{` / `\}` / etc.
-pub(crate) fn extract_texttt_content(node: &SyntaxNode) -> String {
-    let mut content = String::new();
+fn extract_texttt_into(node: &SyntaxNode, content: &mut String, skip_spaces: &mut bool) {
     for child in node.children_with_tokens() {
         match child {
             SyntaxElement::Token(t) => match t.kind() {
-                SyntaxKind::TokenLBrace | SyntaxKind::TokenRBrace => continue,
-                SyntaxKind::TokenCommandSym => {
-                    if let Some(unescaped) = unescape_texttt_command(t.text()) {
-                        content.push_str(unescaped);
+                SyntaxKind::TokenLBrace | SyntaxKind::TokenRBrace => {
+                    *skip_spaces = false;
+                }
+                SyntaxKind::TokenWhiteSpace => {
+                    if *skip_spaces {
+                        let rest = t.text().trim_start_matches([' ', '\t']);
+                        *skip_spaces = false;
+                        content.push_str(rest);
                     } else {
                         content.push_str(t.text());
                     }
                 }
-                _ => content.push_str(t.text()),
+                SyntaxKind::TokenCommandSym => {
+                    if let Some((unescaped, drops_space)) = unescape_texttt_command(t.text()) {
+                        content.push_str(unescaped);
+                        *skip_spaces = drops_space;
+                    } else {
+                        *skip_spaces = false;
+                        content.push_str(t.text());
+                    }
+                }
+                _ => {
+                    *skip_spaces = false;
+                    content.push_str(t.text());
+                }
             },
             SyntaxElement::Node(n) => {
                 if n.kind() == SyntaxKind::ItemCmd {
@@ -312,16 +365,37 @@ pub(crate) fn extract_texttt_content(node: &SyntaxNode) -> String {
                         .and_then(|c| c.name_tok())
                         .map(|t| t.text().to_string())
                     {
-                        if let Some(unescaped) = unescape_texttt_command(&cmd_name) {
+                        if let Some((unescaped, drops_space)) = unescape_texttt_command(&cmd_name) {
                             content.push_str(unescaped);
+                            let mut arg_skip = drops_space;
+                            let mut has_args = false;
+                            for arg in n.children() {
+                                if arg.kind() != SyntaxKind::ClauseCommandName {
+                                    has_args = true;
+                                    arg_skip = false;
+                                    extract_texttt_into(&arg, content, &mut arg_skip);
+                                }
+                            }
+                            *skip_spaces = if has_args { arg_skip } else { drops_space };
                             continue;
                         }
                     }
                 }
-                content.push_str(&extract_texttt_content(&n));
+                if n.kind() == SyntaxKind::ItemCurly {
+                    *skip_spaces = false;
+                }
+                extract_texttt_into(&n, content, skip_spaces);
             }
         }
     }
+}
+
+/// Extract content for `\texttt{...}`: strip TeX grouping braces while keeping
+/// literal brackets `[...]` and resolving LaTeX escapes (`\{`, `\_`, `\textbackslash`, etc.).
+pub(crate) fn extract_texttt_content(node: &SyntaxNode) -> String {
+    let mut content = String::new();
+    let mut skip_spaces = false;
+    extract_texttt_into(node, &mut content, &mut skip_spaces);
     content
 }
 
@@ -571,7 +645,7 @@ pub fn convert_caption_text(text: &str) -> String {
                 "texttt" => {
                     result.push('`');
                     if let Some(content) = arg_content {
-                        result.push_str(&content); // Don't recurse for monospace
+                        result.push_str(&unescape_texttt(&content)); // Don't recurse for monospace
                     }
                     result.push('`');
                 }
@@ -634,6 +708,23 @@ pub fn convert_caption_text(text: &str) -> String {
                     }
                     // Otherwise, just skip the unknown command
                 }
+            }
+        } else if ch == '@' {
+            // `@` starts a reference in Typst markup (e.g. jane@example.com),
+            // except inside an active `http://` / `https://` auto-link.
+            if super::context::ProseUrlTracker::ends_in_url(&result) {
+                result.push('@');
+            } else {
+                result.push_str("\\@");
+            }
+        } else if ch == '/' && result.ends_with('/') {
+            if super::context::ProseUrlTracker::ends_in_url(&result)
+                || result.ends_with("http:/")
+                || result.ends_with("https:/")
+            {
+                result.push('/');
+            } else {
+                result.push_str("\\/");
             }
         } else {
             result.push(ch);
